@@ -158,7 +158,7 @@ def _render_details(ctx):
         list_reagents, list_methods, list_units)
     from services.project_config_service import INPUT_VALUE_TYPE_LABELS
     from services.material_workflow_service import available_materials, material_label
-    from ui.project_dialogs import _choice, _text, _key, _qc_choices, _cancel
+    from ui.project_dialogs import _choice, _text, _key, _qc_choices, _cancel, _render_item_unit
     from ui.qc_product_choice import render_product_choice
     from ui.material_registration import render_material_registration_shortcut
     from ui.required_fields import required_field
@@ -170,6 +170,7 @@ def _render_details(ctx):
     dependency_pending = project_dependency_pending(ctx)
     switch_requested = st.button('多个检验项目设置', key='quick_use_group', disabled=registration_pending or dependency_pending)
     tests = list_test_items(include_disabled=False)
+    previous_item = draft.get('test_item_id')
     _choice(ctx, 'test_item_id', '检验项目 *', tests, ['chinese_name', 'abbreviation', 'aliases'])
     left, right = st.columns(2)
     with left:
@@ -177,15 +178,7 @@ def _render_details(ctx):
         _choice(ctx, 'reagent_id', '试剂 *', list_reagents(), ['generic_name', 'trade_name'])
         _choice(ctx, 'method_id', '方法学 *', list_methods(), ['method_name'])
     with right:
-        selected_test = next((row for row in tests.to_dict('records') if row['id'] == draft['test_item_id']), None)
-        if selected_test and ctx.get('quick_test_id') != draft['test_item_id']:
-            ctx['quick_test_id'] = draft['test_item_id']
-            if selected_test.get('default_unit_id') is not None and not pd.isna(selected_test['default_unit_id']):
-                draft['unit_id'] = int(selected_test['default_unit_id'])
-                st.session_state[_key(ctx, 'unit_id')] = draft['unit_id']
-        with required_field(_key(ctx, 'unit_id'),
-                missing=not st.session_state.get(_key(ctx, 'unit_id')), message='请选择单位。'):
-            _choice(ctx, 'unit_id', '单位 *', list_units(), ['symbol', 'unit_name'])
+        selected_test = _render_item_unit(ctx, tests, previous_item, list_units())
         draft['input_value_type'] = st.selectbox('输入值类型', list(INPUT_VALUE_TYPE_LABELS),
             key=_key(ctx, 'input_value_type'), format_func=INPUT_VALUE_TYPE_LABELS.get)
         _qc_choices(ctx)

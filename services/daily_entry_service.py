@@ -7,6 +7,7 @@ import sqlite3
 
 import database
 from services.daily_context_service import get_daily_context, issue, _positive, _digest, _json
+from services.lot_lifecycle_service import selected_reagent_lot
 from services.time_service import local_now, validate_detection_time
 from services.value_type_service import parse_project_input_value
 
@@ -118,13 +119,13 @@ def _validate(c, payload):
                 problem(error, 'value', lid)
             else:
                 parsed.append(dict(qc_level_id=lid, level_id=level['level_id'], value=number, log_value=log_value))
-        try:
-            reagent_id = _positive(requested.get('reagent_lot_id'), '本次实际试剂批号')
-        except ValueError as exc:
-            problem(str(exc), 'reagent_lot_id')
-            reagent_id = None
-        if reagent_id is not None and reagent_id not in {r['id'] for r in item['reagent_options']}:
-            problem('所选试剂批号未通过该检测系统验证、已过期或不适用于本次检测时间。', 'reagent_lot_id')
+        reagent_id = None
+        if not item['reagent_unavailable']:
+            try:
+                lot = selected_reagent_lot(item, requested.get('reagent_lot_id'))
+                reagent_id = lot['id'] if lot else None
+            except ValueError as exc:
+                problem(str(exc), 'reagent_lot_id')
         table = METHOD_TABLES[item['qc_method']][0]
         same = c.execute(f'SELECT id FROM {table} WHERE batch_id=? AND test_time=? ORDER BY id',
                          (item['runtime_batch_id'], payload['test_time'])).fetchall()

@@ -86,7 +86,7 @@ def test_local_edit_round_trip_and_duplicates():
         standalone = save_master_record('unit', {'symbol': 'standalone-unit', 'notes': '第一行\n第二行'})
         assert record('unit', standalone)['notes'] == '第一行\n第二行'
         edit('unit', standalone, symbol='correct-unit')
-        rejected(lambda: edit('unit', standalone, symbol='test-unit', notes='不能部分保存'), '已有同名')
+        rejected(lambda: edit('unit', standalone, symbol='test-unit', notes='不能部分保存'), '同符号')
         rejected(lambda: save_master_record('unit', {'symbol': ' test-unit '}), '已存在')
         rejected(lambda: edit('method', ids['method'], method_name=''), '不能为空')
         rejected(lambda: edit('method', ids['method'], origin_type='official'), '不能编辑')

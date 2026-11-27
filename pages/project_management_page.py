@@ -55,6 +55,7 @@ from services.project_config_service import (
 )
 from ui.common import open_global_page, render_section_intro
 from services.quality_review_service import validate_quality_review
+from services.unit_symbols import match_unit_record
 
 
 QC_METHOD_BY_LABEL = {label: code for code, label in QC_METHOD_LABELS.items()}
@@ -304,7 +305,11 @@ def _template_item_editor_rows(items: pd.DataFrame, lookups: dict[str, object]) 
             "检验项目": items["test_item_name"].astype(str),
             "质控方法": items["qc_method"].map(QC_METHOD_LABELS),
             "输入值类型": items["input_value_type"].map(INPUT_VALUE_TYPE_LABELS),
-            "单位": items["unit_symbol"].fillna("").astype(str),
+            "单位": items["unit_id"].map(
+                lambda value: "" if pd.isna(value) else lookups["unit_label_by_id"].get(
+                    int(value), f"已停用或不可用的单位（#{int(value)}），请重新选择"
+                )
+            ),
             "方法学": items["method_name"].fillna("").astype(str),
             "试剂": items["reagent_id"].map(
                 lambda value: "" if pd.isna(value) else lookups["reagent_label_by_id"].get(
@@ -323,7 +328,8 @@ def _build_editor_lookup_options() -> dict[str, object]:
     units = list_units()
     methods = list_methods()
     reagents = list_reagents()
-    unit_options = [_safe_text(value) for value in units["symbol"].tolist()]
+    unit_label_by_id = dict(zip(units["id"], units["symbol"]))
+    unit_options = list(unit_label_by_id.values())
     method_options = [_safe_text(value) for value in methods["method_name"].tolist()]
     reagent_labels, reagent_ids, reagent_label_by_id = _option_map(
         reagents, _reagent_label, placeholder=""
@@ -333,12 +339,11 @@ def _build_editor_lookup_options() -> dict[str, object]:
         "methods": methods,
         "reagents": reagents,
         "unit_options": unit_options,
+        "unit_label_by_id": unit_label_by_id,
         "method_options": method_options,
         "reagent_options": reagent_labels[1:],
         "reagent_label_by_id": reagent_label_by_id,
-        "unit_id_by_label": {
-            _safe_text(row.get("symbol")): int(row["id"]) for _, row in units.iterrows()
-        },
+        "unit_id_by_label": {label: int(identifier) for identifier, label in unit_label_by_id.items()},
         "method_id_by_label": {
             _safe_text(row.get("method_name")): int(row["id"])
             for _, row in methods.iterrows()
@@ -349,6 +354,7 @@ def _build_editor_lookup_options() -> dict[str, object]:
 
 def _save_editor_rows(template_id: int, edited: pd.DataFrame, lookups: dict[str, object]) -> None:
     rows: list[dict[str, object]] = []
+    units = lookups["units"].to_dict("records")
     for index, row in edited.iterrows():
         if not bool(row.get("保留", True)):
             continue
@@ -357,10 +363,12 @@ def _save_editor_rows(template_id: int, edited: pd.DataFrame, lookups: dict[str,
             qc_method_label = QC_METHOD_LABELS[QC_METHOD_LEGACY_LABELS[qc_method_label]]
         input_type_label = str(row.get("输入值类型") or "")
         unit_label = str(row.get("单位") or "")
+        unit = match_unit_record(units, unit_label) if unit_label else None
+        if unit_label and unit is None:
+            raise ValueError(f"第 {index + 1} 行的单位未登记或已停用，请重新选择。")
         method_label = str(row.get("方法学") or "")
         reagent_label = str(row.get("试剂") or "")
         for field, value, lookup_key in (
-            ("单位", unit_label, "unit_id_by_label"),
             ("方法学", method_label, "method_id_by_label"),
             ("试剂", reagent_label, "reagent_id_by_label"),
         ):
@@ -371,7 +379,7 @@ def _save_editor_rows(template_id: int, edited: pd.DataFrame, lookups: dict[str,
                 "test_item_id": int(row["test_item_id"]),
                 "qc_method": QC_METHOD_BY_LABEL.get(qc_method_label, ""),
                 "input_value_type": INPUT_VALUE_TYPE_BY_LABEL.get(input_type_label, ""),
-                "unit_id": lookups["unit_id_by_label"].get(unit_label),
+                "unit_id": unit["id"] if unit is not None else None,
                 "method_id": lookups["method_id_by_label"].get(method_label),
                 "reagent_id": lookups["reagent_id_by_label"].get(reagent_label),
                 "level_count": int(row.get("水平数") or 1),

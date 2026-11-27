@@ -145,7 +145,7 @@ def test_detection_time_change_clears_unavailable_lot_and_never_restores_it_as_a
         app.get('date_time_input')[0].set_value(datetime(2029, 1, 1)).run()
         clean(app)
         assert app.session_state[choice_key] is None
-        assert any('验证的完成时间、结论和效期' in info.value for info in app.info)
+        assert any('在检测日已过期' in info.value for info in app.info)
         app.get('date_time_input')[0].set_value(datetime(2026, 9, 3, 8)).run()
         clean(app)
         assert app.selectbox(key=choice_key).value is None

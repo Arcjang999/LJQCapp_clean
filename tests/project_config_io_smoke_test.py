@@ -18,6 +18,7 @@ from services.project_config_io_service import (
     build_project_import_template_xlsx,
     build_project_template_xlsx,
     import_project_template_xlsx,
+    prepare_project_template_import,
     preview_project_template_xlsx,
 )
 from services.project_config_service import (
@@ -82,6 +83,53 @@ def test_multi_sheet_xlsx_round_trip() -> None:
     sheets = xlsx_bytes_to_dataframes(payload)
     assert list(sheets) == ["项目配置", "填写说明"]
     assert list(sheets["项目配置"].columns) == PROJECT_IMPORT_COLUMNS + PROJECT_OPTIONAL_COLUMNS
+
+
+def test_unit_aliases_resolve_to_original_ids_in_import_and_editor() -> None:
+    from database import atomic_write
+    from pages.project_management_page import (
+        _build_editor_lookup_options, _save_editor_rows, _template_item_editor_rows,
+    )
+    from services.master_data_service import list_units
+
+    with TemporaryDatabaseContext():
+        deps = _seed_v11_configuration_dependencies()
+        template = create_project_template(template_name='单位导入核对',
+            lab_instrument_id=deps['lab_instrument_id'], qc_material_id=deps['qc_material_id'])
+        units = list_units().set_index('symbol')
+        micro, milli = (int(units.loc[symbol, 'id']) for symbol in ('μmol/L', 'mmol/L'))
+        workbook = xlsx_bytes_to_dataframes(_import_workbook())
+        workbook['项目配置']['单位*'] = ['umol/L', 'mmol/L']
+        data = dataframes_to_xlsx_bytes(workbook)
+        preview = prepare_project_template_import(template, data)
+        assert not preview['errors'] and preview['created']['单位'] == 0
+        result = import_project_template_xlsx(template, data)
+        assert result['created']['单位'] == 0
+        assert list_template_items(template)['unit_id'].tolist() == [micro, milli]
+        lookups = _build_editor_lookup_options()
+        edited = _template_item_editor_rows(list_template_items(template), lookups)
+        edited.loc[0, '单位'] = 'µmol/L'
+        _save_editor_rows(template, edited, lookups)
+        assert list_template_items(template)['unit_id'].tolist() == [micro, milli]
+
+        # Some laboratories already have a separate ID for an alternative spelling.
+        with atomic_write() as connection:
+            cursor = connection.execute("""INSERT INTO md_units (uid, origin_type, symbol)
+                VALUES ('old-micro-id', 'hospital', 'umol/L')""")
+            previous_id = int(cursor.lastrowid)
+        workbook = xlsx_bytes_to_dataframes(build_project_template_xlsx(template))
+        row = workbook['项目配置']
+        row.loc[0, '单位*'] = 'µmol/L'
+        row.loc[0, '单位标识'] = ''
+        ambiguous = prepare_project_template_import(template, dataframes_to_xlsx_bytes(workbook))
+        assert any('单位' in error for error in ambiguous['errors'])
+        row.loc[0, '单位标识'] = 'old-micro-id'
+        import_project_template_xlsx(template, dataframes_to_xlsx_bytes(workbook))
+        assert list_template_items(template)['unit_id'].tolist() == [previous_id, milli]
+        row.loc[0, '单位*'] = 'mmol/L'
+        mismatch = prepare_project_template_import(template, dataframes_to_xlsx_bytes(workbook))
+        assert any('单位' in error for error in mismatch['errors'])
+        assert list_template_items(template)['unit_id'].tolist() == [previous_id, milli]
 
 
 def test_project_import_export_and_lot_export_round_trip() -> None:
@@ -256,6 +304,7 @@ def test_renamed_qc_labels_keep_old_imports_and_editor_rows_compatible() -> None
 if __name__ == "__main__":
     tests = [
         test_multi_sheet_xlsx_round_trip,
+        test_unit_aliases_resolve_to_original_ids_in_import_and_editor,
         test_project_import_export_and_lot_export_round_trip,
         test_quality_review_export_is_readable_but_cannot_confirm_an_import,
         test_lot_export_keeps_frozen_sources_when_project_changes,

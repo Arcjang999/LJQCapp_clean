@@ -102,6 +102,10 @@ def range_source_version(method, batch_id, start_date, end_date, *, handling_ver
             period=period.to_payload(), handling_versions=handling_versions, results=results, contexts=contexts,
             context_levels=levels, evaluations=evaluations, profiles=profiles, events=events,
             event_reports=event_reports, event_revisions=revisions, binding=binding, settings=get_report_settings_with_fallbacks().to_payload())
+        from services.retest_history_service import exclusions_for_results
+        exclusions = exclusions_for_results(c, method, batch_id)
+        if exclusions:
+            raw['rule_history_exclusions'] = {key: sorted(values) for key, values in exclusions.items()}
         if method == 'zscore':
             raw['level_results'] = rows(c, '''SELECT l.* FROM zscore_level_results l JOIN zscore_runs r ON r.id=l.run_id
                 WHERE r.batch_id=? ORDER BY l.id''', (batch_id,))

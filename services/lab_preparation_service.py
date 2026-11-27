@@ -17,6 +17,7 @@ from database import atomic_write, read_snapshot
 from services import master_data_service as master
 from services.export_utils import dataframes_to_xlsx_bytes, xlsx_bytes_to_dataframes
 from services.settings_service import get_report_settings, save_report_settings_form
+from services.unit_symbols import match_unit_record, normalize_unit
 
 
 UNIT_FIELDS = OrderedDict((
@@ -66,6 +67,14 @@ def _text(value):
 
 def _norm(value):
     return _text(value).casefold()
+
+
+def _field_key(field, value):
+    if field == 'symbol':
+        return normalize_unit(_text(value))
+    if field == 'ucum_code':
+        return _text(value)
+    return _norm(value)
 
 
 def _snapshot(connection):
@@ -199,8 +208,12 @@ class _Planner:
 
     def match(self, entity, payload, keys, required):
         def equal(row):
-            return all(_norm(row.get(key)) == _norm(payload.get(key)) for key in keys)
-        matches = [row for row in self.records[entity] if equal(row)]
+            return all(_field_key(key, row.get(key)) == _field_key(key, payload.get(key)) for key in keys)
+        if entity == 'unit':
+            unit = match_unit_record(self.records['unit'], payload['symbol'])
+            matches = [unit] if unit is not None else []
+        else:
+            matches = [row for row in self.records[entity] if equal(row)]
         active = [row for row in matches if not row.get('is_disabled')]
         if len(active) > 1:
             raise ValueError('已有资料不唯一，请填写已登记标识明确引用。')
@@ -225,7 +238,7 @@ class _Planner:
     @staticmethod
     def check_values(record, payload):
         for field, value in payload.items():
-            if value not in ('', None) and _norm(record.get(field)) != _norm(value):
+            if value not in ('', None) and _field_key(field, record.get(field)) != _field_key(field, value):
                 raise ValueError('填写内容与已有资料冲突，请在对应的资料管理页面核对并编辑，或修正清单后重新审查。')
 
     def manufacturer(self, name, category):

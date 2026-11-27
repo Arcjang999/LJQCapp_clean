@@ -133,6 +133,8 @@ def build_event_report_package_from_snapshot(event: dict, attachments: list[dict
                                             lab_info=None, generated_at=None) -> dict:
     """Render an already frozen revision without querying a different live state."""
     event = deepcopy(event)
+    event.pop('current_classification', None)
+    event.pop('current_rule_names', None)
     event_id, revision = int(event['event_id']), int(event['revision_no'])
     uid = uuid4().hex
     info = deepcopy(lab_info) if lab_info is not None else asdict(get_report_settings_with_fallbacks())
@@ -186,7 +188,10 @@ def render_event_report_pdf(package: dict) -> bytes:
     retests = []
     for index, ref in enumerate(event.get("retest_refs") or [], 1):
         snapshot = ref.get("snapshot") or {}
-        retests.append(f"复测{index}：{_text(snapshot.get('test_time'))}；结论 {CLASSIFICATION_LABELS.get(snapshot.get('classification'), _text(snapshot.get('classification')))}；触发规则 {_text(snapshot.get('rule_names'))}；差异说明 {_text(ref.get('difference_reason'))}。")
+        rules = '未触发' if snapshot.get('evaluation_complete') and not snapshot.get('rule_names') else _text(snapshot.get('rule_names'))
+        retests.append(f"复测{index}：{_text(snapshot.get('test_time'))}；结论 {CLASSIFICATION_LABELS.get(snapshot.get('classification'), _text(snapshot.get('classification')))}；触发规则 {rules}；差异说明 {_text(ref.get('difference_reason'))}。")
+        if snapshot.get('review_unavailable'):
+            retests.append('复测采用已保存结论。标准化结果或规则配置不完整，无法重新判读。')
         retests.extend(_level_paragraphs(snapshot))
     sections.extend([
         _section("关联复测", retests or ["尚未填写复测记录，请结合实验室实际复测情况核对。"]),

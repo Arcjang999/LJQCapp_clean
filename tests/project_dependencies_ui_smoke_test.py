@@ -31,6 +31,35 @@ def inline_key(app, field):
 
 
 class ProjectDependenciesUiTests(unittest.TestCase):
+    def test_recommended_units_do_not_follow_analyte_and_inline_unit_preserves_draft(self):
+        from services.master_data_service import list_test_items, list_units, create_test_item
+        with IsolatedDatabase():
+            values = metadata_values()
+            future = create_test_item(chinese_name='新开展的实验室项目')
+            app = open_details(values)
+            def choose(field, value):
+                app.selectbox(key=draft_key(app, field)).set_value(value).run()
+                assert_clean(app)
+            items = list_test_items()
+            units = list_units()
+            creat = int(items[items.standard_code == '1700404A'].iloc[0].id)
+            micro = int(units[units.symbol == 'μmol/L'].iloc[0].id)
+            choose('test_item_id', creat)
+            self.assertEqual(micro, app.selectbox(key=draft_key(app, 'unit_id')).value)
+            choose('test_item_id', future)
+            self.assertIsNone(app.selectbox(key=draft_key(app, 'unit_id')).value)
+            prefix = dependency_prefix(app)
+            app.selectbox(key=prefix + '_type').set_value('unit').run()
+            app.button(key=prefix + '_open').click().run()
+            app.text_input(key=inline_key(app, 'symbol')).set_value('Lab-X/L')
+            app.button(key='md_dialog_save').click().run()
+            assert_clean(app)
+            saved_units = list_units()
+            custom = int(saved_units[saved_units.symbol == 'Lab-X/L'].iloc[0].id)
+            self.assertEqual(custom, app.selectbox(key=draft_key(app, 'unit_id')).value)
+            self.assertEqual(future, app.selectbox(key=draft_key(app, 'test_item_id')).value)
+            self.assertEqual(values['lab_instrument_id'], app.selectbox(key=draft_key(app, 'lab_instrument_id')).value)
+
     def test_mode_switch_reads_latest_payload_before_both_confirmations(self):
         with IsolatedDatabase():
             app = open_details(metadata_values())

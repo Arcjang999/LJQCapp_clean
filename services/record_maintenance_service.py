@@ -39,6 +39,7 @@ def _fingerprint(record):
 
 
 def get_record_context(method, record_id, batch_id=None):
+    from services.retest_history_service import current_evaluation
     with read_snapshot() as connection:
         record = _raw_record(connection, method, record_id)
         actual_batch_id = int(record['batch_id'])
@@ -57,7 +58,7 @@ def get_record_context(method, record_id, batch_id=None):
             WHERE ''' + {'lj': 'lj_result_id', 'zscore': 'zscore_run_id', 'instant': 'instant_result_id'}[method] + '=?',
             (int(record_id),)).fetchone()
         snapshot = json.loads(source[0]) if source else {}
-        saved_evaluation = connection.execute('''SELECT e.evaluation_json FROM qc_result_evaluations e
+        saved_evaluation = connection.execute('''SELECT e.evaluation_json,e.reason FROM qc_result_evaluations e
             JOIN qc_result_contexts x ON x.id=e.context_id WHERE x.''' +
             {'lj': 'lj_result_id', 'zscore': 'zscore_run_id', 'instant': 'instant_result_id'}[method] +
             '=? ORDER BY e.id DESC LIMIT 1', (int(record_id),)).fetchone()
@@ -71,8 +72,16 @@ def get_record_context(method, record_id, batch_id=None):
                         if int(item.get('run_id', item['id'])) == int(record_id)), None)
             if run and run.get('is_locked_for_maintenance'):
                 availability = {'allowed': False, 'reason': '该批次已完成建靶，原始检测值已锁定，可查看判读和维护记录。'}
+        original = json.loads(saved_evaluation[0]) if saved_evaluation else {}
+        evaluation = current_evaluation(connection, method, int(record_id), original,
+                                        batch_id=actual_batch_id, review_cache={})
+        before = original.get('result', original.get('run', original))
+        after = evaluation.get('result', evaluation.get('run', evaluation))
+        revised = any(before.get(key) != after.get(key) for key in
+                      ('status', 'run_status', 'rule_hits', 'rule_hits_run'))
         return {'method': method, 'record': record, 'batch': batch, 'source': snapshot,
-            'evaluation': json.loads(saved_evaluation[0]) if saved_evaluation else {},
+            'evaluation': evaluation,
+            'retest_review_changed': revised or bool(saved_evaluation and saved_evaluation['reason'] == 'retest_review'),
             'input_value_type': snapshot.get('input_value_type') or batch.get('input_value_type') or 'raw',
             'fingerprint': _fingerprint(record), 'history': history,
             'edit_allowed': availability['allowed'], 'edit_reason': availability['reason']}

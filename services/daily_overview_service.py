@@ -70,8 +70,8 @@ def list_overview_bindings(*,include_disabled=False):
         return rows + transferred
 
 
-def _record(row, method, levels):
-    payload = _json(row.get('evaluation_json'))
+def _record(row, method, levels, *, evaluation=None):
+    payload = _json(row.get('evaluation_json')) if evaluation is None else evaluation
     data = payload.get('result',payload) if method=='lj' else payload.get('run',payload)
     phase = data.get('phase',row.get('phase'))
     phase = 'formal' if phase in ('formal_qc','正式数据') else 'building' if phase in ('target_building','建靶数据','待建靶') else 'unknown'
@@ -112,6 +112,7 @@ def _separate_quality_versions(connection,method,batch_id,month,quality):
 
 
 def get_daily_overview(day=None, *, lab_instrument_id=None, template_id=None, qc_material_id=None, qc_method=None, search=''):
+    from services.retest_history_service import current_evaluation
     started=perf_counter()
     day=date.fromisoformat(str(day or date.today())[:10]);start=datetime.combine(day,time.min);end=start+timedelta(days=1)
     bindings=list_overview_bindings()
@@ -120,6 +121,7 @@ def get_daily_overview(day=None, *, lab_instrument_id=None, template_id=None, qc
           and (not qc_method or r['qc_method']==qc_method) and fuzzy_match(search,r['template_name'],r['test_item_name'],r['test_item_abbreviation'],r['instrument_name'],r['material_name'])]
     month=day.strftime('%Y-%m');items=[]
     with read_snapshot() as c:
+        review_cache = {}
         for binding in rows:
             item=dict(binding);method=item['qc_method'];bid=item['runtime_batch_id'];records=[]
             item.update(records=records,count=0,ever_reject=False,latest=None,phase='请先确认项目批次后再录入',quality={'period':month,'rows':[]},read_error='')
@@ -143,7 +145,9 @@ def get_daily_overview(day=None, *, lab_instrument_id=None, template_id=None, qc
                 raw=[dict(r) for r in c.execute('SELECT * FROM zscore_level_results WHERE run_id=? ORDER BY level_id,id',(source['id'],))] if method=='zscore' else [dict(source)]
                 for n,level in enumerate(raw):
                     level.update(material[n] if n<len(material) else {})
-                records.append(_record(source,method,raw))
+                evaluation = current_evaluation(c, method, source['id'], _json(source.get('evaluation_json')),
+                                                batch_id=bid, review_cache=review_cache)
+                records.append(_record(source, method, raw, evaluation=evaluation))
             if method=='instant':
                 from services.instant_service import analyze_instant_results
                 history=get_instant_results(bid,include_manual_note=True)

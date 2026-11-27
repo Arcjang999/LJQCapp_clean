@@ -104,6 +104,13 @@ def _context(connection, entity_type: str, entity_id: int) -> dict:
             safe = safe | {'department_name', 'instrument_group', 'location'}
         locked = EDIT_FIELDS[entity_type] - safe
         reason = '此条资料已用于项目或其他资料，名称、代码等不能直接修改；更换时请新增资料。'
+    if entity_type == 'test_item':
+        # The laboratory preference applies only when setting up a new item.
+        # Historical projects and lots have their own stored unit_id.
+        locked = set(locked) - {'default_unit_id'}
+        if reason:
+            source = '系统收录的检验项目' if record['origin_type'] == 'official' else '此条资料已用于项目或其他资料'
+            reason = source + '，名称、编码等不能直接修改。默认单位可调整，供以后建项时选用。'
     if entity_type == 'alias':
         locked = set(locked) | {'entity_type', 'entity_id'}
         if not reason:
@@ -218,6 +225,8 @@ def save_master_record(entity_type: str, values: dict, *, entity_id: int | None 
             master._save_manufacturer_categories(connection, entity_id, changes.pop('categories'))
         if not changes:
             return int(entity_id)
+        if entity_type == 'unit' and 'symbol' in changes:
+            master._check_unit_symbol(connection, changes['symbol'], exclude_id=entity_id)
         if entity_type == 'alias' and 'alias_text' in changes:
             changes['normalized_alias'] = master._normalize_alias(normalized['alias_text'])
         try:

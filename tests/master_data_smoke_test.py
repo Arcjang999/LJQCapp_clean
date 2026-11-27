@@ -63,7 +63,7 @@ def _seed_complete_master_data() -> dict[str, int]:
         legal_name="示例诊断技术有限公司",
         country_or_region="中国",
     )
-    unit_id = create_unit(symbol="ng/mL", unit_name="纳克每毫升")
+    unit_id = create_unit(symbol="BAU/mL", unit_name="结合抗体单位每毫升")
     method_id = create_method(method_name="化学发光法", method_category="免疫")
     test_item_id = create_test_item(
         chinese_name="示例分析物",

@@ -154,14 +154,15 @@ class InstantDailyTransferTests(unittest.TestCase):
         self.assertFalse(validate_submission(request(first, ctx))['valid'])
         self.assertEqual(before, dump())
 
-    def test_target_disabled_and_missing_reagent_still_block_entry(self):
+    def test_unmanaged_reagent_allows_unknown_but_disabled_transfer_target_still_blocks_entry(self):
         f = fixture(reagent=False)
         moved = confirm_instant_transfer_to_lj(f['batch_id'])
         ctx = context(f)
         self.assertEqual('lj', ctx['items'][0]['qc_method'])
-        self.assertFalse(ctx['items'][0]['writable'])
+        self.assertTrue(ctx['items'][0]['writable'])
+        self.assertFalse(ctx['items'][0]['reagent_required'])
         self.assertEqual([], ctx['items'][0]['reagent_options'])
-        self.assertFalse(validate_submission(request(f, ctx))['valid'])
+        self.assertTrue(validate_submission(request(f, ctx))['valid'])
         with db.get_connection() as c:
             c.execute('UPDATE batches SET is_disabled=1 WHERE id=?', (moved['target_batch_id'],))
         before = dump()

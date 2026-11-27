@@ -2532,7 +2532,13 @@ def get_results(batch_id: int, include_manual_note: bool = False) -> pd.DataFram
         if include_manual_note:
             dataframe["manual_note"] = dataframe["manual_note"].fillna("")
     from services.lot_lifecycle_service import attach_context_columns
-    return attach_context_columns(dataframe, "lj", batch_id)
+    dataframe = attach_context_columns(dataframe, "lj", batch_id)
+    if not dataframe.empty:
+        from services.retest_history_service import exclusions_for_results, lj_review_context
+        with get_connection() as connection:
+            dataframe.attrs['retest_exclusions'] = exclusions_for_results(connection, 'lj', batch_id)
+            dataframe.attrs['legacy_r4s_ids'] = lj_review_context(connection, batch_id)
+    return dataframe
 
 
 def set_result_building_inclusion_state(

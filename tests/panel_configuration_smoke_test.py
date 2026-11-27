@@ -254,7 +254,7 @@ def panel_page(template_id):
 def test_real_panel_dialog_preview_cancel_and_save():
     with TemporaryDatabaseContext():
         d, source, rows = seed()
-        save_template_items(source, rows)
+        save_template_items(source, [dict(row, target_statistics_mode='cumulative') for row in rows])
         target = create_project_template(template_name='目标草稿', lab_instrument_id=d['lab_instrument_id'], qc_material_id=d['qc_material_id'])
         app = AppTest.from_function(panel_page, args=(target,), default_timeout=20).run()
         app.button(key='start_panel').click().run()
@@ -281,6 +281,30 @@ def test_real_panel_dialog_preview_cancel_and_save():
         assert get_project_template(target)['status'] == 'draft'
         assert template_item_rows(target)[0]['qc_method'] == 'zscore'
         assert template_item_rows(target)[0]['notes'] == '逐项编辑保留'
+
+
+def test_new_panel_proposes_units_per_project_without_assigning_a_shared_unit():
+    from services.master_data_service import list_test_items, list_units
+    with TemporaryDatabaseContext():
+        _, target, _ = seed()
+        dictionary = list_test_items()
+        items = {code: int(dictionary[dictionary.standard_code == code].iloc[0].id)
+                 for code in ('1700404A', '1400605A')}
+        units = {row['symbol']: row['id'] for row in list_units().to_dict('records')}
+        app = AppTest.from_function(panel_page, args=(target,), default_timeout=20).run()
+        app.button(key='start_panel').click().run()
+        token = app.session_state['project_workspace_dialog']['token']
+        app.radio(key='panel_source_' + token).set_value('选择检验项目').run()
+        app.multiselect(key='panel_source_tests_选择检验项目' + token).set_value(list(items.values())).run()
+        app.selectbox(key='panel_default_' + token + '_target_statistics_mode').set_value('cumulative').run()
+        app.button(key='panel_source_preview').click().run()
+        assert not app.exception
+        rows = app.session_state['project_workspace_dialog']['draft']['rows']
+        expected = {items['1700404A']: units['μmol/L'], items['1400605A']: units['mmol/L']}
+        assert {row['test_item_id']: row['unit_id'] for row in rows} == expected
+        app.button(key='panel_save').click().run()
+        assert not app.exception
+        assert dict(zip(list_template_items(target).test_item_id, list_template_items(target).unit_id)) == expected
 
 
 if __name__ == '__main__':

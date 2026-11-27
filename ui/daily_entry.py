@@ -108,6 +108,11 @@ def _field(field,key):
         draft[field]=(value.isoformat(sep=' ', timespec='minutes') if value else '') if field=='test_time' else value
         draft['frozen']=None
         draft.pop('paste_preview',None);draft.pop('file_preview',None)
+        if field == 'test_time' and value:
+            try:
+                _refresh_context(draft)
+            except (ValueError, TypeError) as exc:
+                draft['errors'] = [str(exc)]
 
 
 def _map_field(field,item_id,key):
@@ -365,17 +370,24 @@ def render_daily_entry():
             options={r['id']:r for r in item.get('reagent_options',[])}
             rk=f'entry_reagent_{token}_{key}'
             if rk not in st.session_state:st.session_state[rk]=draft['reagents'].get(key)
-            if st.session_state[rk] not in options:st.session_state[rk]=None
-            st.selectbox('实际试剂批号',[None,*options],key=rk,format_func=lambda v:'请选择' if v is None else options[v]['lot_no'],on_change=_map_field,args=('reagents',key,rk))
+            if st.session_state[rk] not in options:
+                st.session_state[rk]=None
+                draft['reagents'][key]=None
+            if options:
+                st.selectbox('实际试剂批号',[None,*options],key=rk,format_func=lambda v:'请选择' if v is None else options[v]['lot_no'],on_change=_map_field,args=('reagents',key,rk))
+            elif not item['reagent_required']:
+                st.caption('该项目尚无试剂批号验证或使用记录，本次批号将记为“未记录”。')
             nk=f'entry_note_{token}_{key}'
             if nk not in st.session_state:st.session_state[nk]=draft['notes'].get(key,'')
             st.text_input('本次备注',key=nk,on_change=_map_field,args=('notes',key,nk))
-            _errors(item.get('issues',[]))
+            _errors([issue for issue in item.get('issues', []) if issue not in draft.get('errors', [])])
             st.dataframe(pd.DataFrame([{'水平':l.get('level_name',''),'实际批号':l.get('lot_no',''),'有效期':l.get('expiry_date',''),'浓度编号':l.get('level_code','')} for l in item['levels']]),hide_index=True,width='stretch')
             if st.button('打开本项批次设置',key='entry_setup_'+key):
                 from ui.project_navigation import open_project_setup
                 open_project_setup(item['template_id'],config_id=item['lot_config_id'],lot_config_item_id=item['lot_config_item_id'])
             targets={issue.get('settings_target','project') for issue in item.get('issues',[])}
+            if item['writable'] and not item['reagent_required']:
+                targets.add('reagent')
             targets.update(issue.get('settings_target','project') for issue in draft.get('errors',[])
                 if isinstance(issue,dict) and str(issue.get('row_key'))==key)
             labels={'quality':'核对本项质量目标','parameters':'核对本项均值和标准差',
@@ -399,7 +411,7 @@ def render_daily_entry():
             help='检查检测值、时间、人员和实际批号，列出需要补齐或修改的项目。通过后可确认保存整组。'):
         from services.daily_entry_service import validate_submission
         try:
-            if draft['test_time']!=draft['context'].get('test_time'):
+            if _entry_time(draft['test_time'])!=draft['context'].get('test_time'):
                 from services.daily_context_service import get_daily_context
                 draft['context']=get_daily_context(test_time=_entry_time(draft['test_time']),**draft['context']['selection'])
             validation=validate_submission(build_request(draft));draft['errors']=validation['errors'];draft['frozen']=validation.get('frozen_request') if validation['valid'] else None
@@ -424,7 +436,15 @@ def render_daily_entry():
             if key.startswith('entry_note_'+token):st.session_state.pop(key,None)
         st.rerun()
     if draft.get('frozen'):
-        st.info(f"本组 {len(draft['selected'])} 项已核对，请确认检测时间 {draft['test_time']}、检测人 {draft['operator']} 和全部实际批号。")
+        st.info(f"请核对检测时间 {draft['test_time']}、检测人 {draft['operator']} 和下表实际使用的试剂批号，再确认保存。")
+        reviewed = []
+        for row in draft['frozen']['items']:
+            item = item_map[row['row_key']]
+            lots = {lot['id']: lot['lot_no'] for lot in item['reagent_options']}
+            reviewed.append({'检验项目': item['test_item_name'],
+                             '按检测时间建议的批号': lots.get(item['suggested_reagent_lot_id'], '无'),
+                             '确认保存的实际批号': lots.get(row.get('reagent_lot_id'), '未记录')})
+        st.dataframe(pd.DataFrame(reviewed), hide_index=True, width='stretch')
         if st.button('确认保存整组',type='primary',key='entry_commit',
                 help='一次保存所选检验项目的全部水平结果，并显示各项质控判定。'):
             from services.daily_entry_service import submit_daily

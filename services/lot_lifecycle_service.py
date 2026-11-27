@@ -10,7 +10,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from database import atomic_write, get_connection
+from database import atomic_write, get_connection, read_snapshot
 
 CONTEXT_COLUMNS = {'lj': 'lj_result_id', 'zscore': 'zscore_run_id', 'instant': 'instant_result_id'}
 RESULT_TABLES = {'lj': 'results', 'zscore': 'zscore_runs', 'instant': 'instant_results'}
@@ -46,6 +46,20 @@ def source_product_ids(connection, source):
     return products
 
 
+def detection_system_id(connection, source, *, create=False):
+    item_id = source.get('project_template_item_id')
+    identity = source.get('identity') or []
+    if not item_id or len(identity) < 8:
+        return None
+    key = json.dumps([item_id, *[identity[i] for i in (0, 3, 4, 5, 6, 7)]])
+    if create:
+        connection.execute(
+            'INSERT OR IGNORE INTO qc_detection_systems(template_item_id,identity_json,snapshot_json) VALUES(?,?,?)',
+            (item_id, key, json.dumps(source, ensure_ascii=False)))
+    system = connection.execute('SELECT id FROM qc_detection_systems WHERE identity_json=?', (key,)).fetchone()
+    return system[0] if system else None
+
+
 def source_context(connection, method, batch_id, *, read_only=False):
     if method not in CONTEXT_COLUMNS:
         raise ValueError('不支持的质控方法。')
@@ -72,14 +86,7 @@ def source_context(connection, method, batch_id, *, read_only=False):
                                     (binding['lot_config_item_id'],)).fetchone()
         if choice:
             source.setdefault('product_choice_review', json.loads(choice[0] or '{}'))
-    identity = source.get('identity') or []
-    if source.get('project_template_item_id') and len(identity) >= 8:
-        system_identity = json.dumps([source['project_template_item_id'], *[identity[i] for i in (0,3,4,5,6,7)]])
-        if not read_only:
-            connection.execute('INSERT OR IGNORE INTO qc_detection_systems(template_item_id,identity_json,snapshot_json) VALUES(?,?,?)',
-                (source['project_template_item_id'],system_identity,json.dumps(source,ensure_ascii=False)))
-        system = connection.execute('SELECT id FROM qc_detection_systems WHERE identity_json=?',(system_identity,)).fetchone()
-        source['system_id'] = system[0] if system else None
+    source['system_id'] = detection_system_id(connection, source, create=not read_only)
     return source, binding, batch
 
 
@@ -292,20 +299,67 @@ def switch_reagent_lots(*, selections, effective_at, operator, reason):
     return events
 
 
-def result_lot_options(method,batch_id,test_time):
-    when=timestamp(test_time)
-    with get_connection() as c:
-        source,_,_=source_context(c,method,batch_id)
-        item=source.get('project_template_item_id');system_id=source.get('system_id')
-        if not system_id:
-            return {'template_item_id':None,'revision':0,'options':[],'suggested_lot_id':None}
-        choices=c.execute('''SELECT l.*,MAX(v.id) AS verification_id FROM md_reagent_lots l
-            JOIN qc_lot_verifications v ON v.reagent_lot_id=l.id JOIN md_reagents r ON r.id=l.reagent_id
-            WHERE r.is_disabled=0 AND v.system_id=? AND v.conclusion='pass' AND v.confirmed_at<=? AND l.is_disabled=0
-            AND l.expiry_date>=? AND v.id=(SELECT v2.id FROM qc_lot_verifications v2 WHERE v2.system_id=v.system_id AND v2.reagent_lot_id=l.id AND v2.confirmed_at<=? ORDER BY v2.confirmed_at DESC,v2.id DESC LIMIT 1) GROUP BY l.id ORDER BY l.id''',(system_id,when,when[:10],when)).fetchall()
-        default=c.execute('SELECT reagent_lot_id FROM qc_reagent_lot_usage WHERE system_id=? AND effective_at<=? ORDER BY effective_at DESC,id DESC LIMIT 1',(system_id,when)).fetchone()
-        return {'template_item_id':item,'system_id':system_id,'revision':result_selection_revision(c,source),'options':[dict(r) for r in choices],
-                'suggested_lot_id':default[0] if default else None}
+def reagent_selection_context(connection, source, test_time):
+    """Evaluate the same system and detection time for entry, review and commit."""
+    when = timestamp(test_time)
+    system_id = source.get('system_id')
+    usage = usage_revision(connection, system_id)
+    rows = connection.execute("""
+        WITH ranked AS (
+            SELECT id, reagent_lot_id, confirmed_at, conclusion,
+                   ROW_NUMBER() OVER (PARTITION BY reagent_lot_id
+                       ORDER BY (confirmed_at <= ?) DESC, confirmed_at DESC, id DESC) AS priority
+            FROM qc_lot_verifications WHERE system_id=? AND reagent_lot_id IS NOT NULL)
+        SELECT l.*, r.is_disabled AS product_disabled, v.id AS verification_id, v.confirmed_at, v.conclusion
+        FROM ranked v JOIN md_reagent_lots l ON l.id=v.reagent_lot_id
+        JOIN md_reagents r ON r.id=l.reagent_id WHERE v.priority=1 ORDER BY l.id""", (when, system_id))
+    eligible, reasons = [], set()
+    identity = source.get('identity') or []
+    for lot in rows:
+        if len(identity) >= 8 and lot['reagent_id'] != identity[7]:
+            reasons.add('批号不属于本项目配置的试剂产品')
+        elif lot['is_disabled'] or lot['product_disabled']:
+            reasons.add('批号或试剂产品已停用')
+        elif not lot['expiry_date'] or lot['expiry_date'] < when[:10]:
+            reasons.add('批号缺少有效期或在检测日已过期')
+        elif lot['confirmed_at'] > when:
+            reasons.add('验证时间晚于检测时间')
+        elif lot['conclusion'] != 'pass':
+            reasons.add('当时最近一次验证未通过')
+        else:
+            eligible.append(dict(lot))
+    current = connection.execute("""SELECT reagent_lot_id FROM qc_reagent_lot_usage
+        WHERE system_id=? AND effective_at<=? ORDER BY effective_at DESC,id DESC LIMIT 1""",
+        (system_id, when)).fetchone()
+    managed = bool(eligible or reasons or usage)
+    unavailable = ''
+    if managed and not eligible:
+        unavailable = '所填检测时间没有可用的试剂批号。' + '、'.join(sorted(reasons) or ['该项目缺少批号验证']) + '。'
+    suggested = current[0] if current and any(r['id'] == current[0] for r in eligible) else None
+    return dict(system_id=system_id, usage_revision=usage, selection_revision=result_selection_revision(connection, source),
+                reagent_options=eligible, suggested_reagent_lot_id=suggested,
+                reagent_required=managed, reagent_unavailable=unavailable)
+
+
+def selected_reagent_lot(context, identifier, *, allow_unknown=False):
+    if identifier is None or identifier == '':
+        if context['reagent_required'] and not allow_unknown:
+            raise ValueError(context['reagent_unavailable'] or '请明确选择本次实际使用的试剂批号。')
+        return None
+    for lot in context['reagent_options']:
+        if str(lot['id']) == str(identifier).strip():
+            return lot
+    raise ValueError('所选试剂批号不适用于该项目或检测时间，请核对验证的完成时间、结论和效期。')
+
+
+def result_lot_options(method, batch_id, test_time):
+    with read_snapshot() as connection:
+        source, _, _ = source_context(connection, method, batch_id, read_only=True)
+        context = reagent_selection_context(connection, source, test_time)
+        return dict(template_item_id=source.get('project_template_item_id'), system_id=context['system_id'],
+                    revision=context['selection_revision'], options=context['reagent_options'],
+                    suggested_lot_id=context['suggested_reagent_lot_id'], required=context['reagent_required'],
+                    unavailable=context['reagent_unavailable'])
 
 
 def record_result_context(connection, method, result_id, batch_id, test_time, selection=None, *, provenance='recorded', source_context_id=None):
@@ -319,19 +373,14 @@ def record_result_context(connection, method, result_id, batch_id, test_time, se
             from services.qc_product_recommendation_service import product_scope_revision
             source['product_recommendation_revision'] = product_scope_revision(reagent_id=identity[7],
                 lab_instrument_id=identity[0], test_item_id=identity[3], method_id=identity[6])
-        revision=usage_revision(connection,system_id) if system_id else 0
-        # Legacy imports without explicit lot must remain unknown, never inherit today's default.
-        if 'expected_revision' in selection and int(selection['expected_revision'])!=result_selection_revision(connection,source):
+        context = reagent_selection_context(connection, source, test_time)
+        if 'expected_revision' in selection and int(selection['expected_revision']) != context['selection_revision']:
             raise ValueError('试剂使用或质控品适用资料已变化，请刷新并重新确认本次实际批号与材料。')
-        if selection.get('reagent_lot_id'):
-            choices=result_lot_options(method,batch_id,test_time)
-            lot=next((r for r in choices['options'] if r['id']==int(selection['reagent_lot_id'])),None)
-            if lot is None:
-                raise ValueError('所选批号不适用于该项目或检测时间，需先完成验证并核对效期。')
-            usage=connection.execute('''SELECT id FROM qc_reagent_lot_usage WHERE system_id=? AND reagent_lot_id=?
-                AND effective_at<=? ORDER BY effective_at DESC,id DESC LIMIT 1''',(system_id,lot['id'],timestamp(test_time))).fetchone()
-        elif revision and not selection.get('allow_unknown'):
-            raise ValueError('请明确选择本次实际使用的试剂批号；旧资料导入可明确标记未记录。')
+        # Historical imports can explicitly retain an unknown lot, even in a managed system.
+        lot = selected_reagent_lot(context, selection.get('reagent_lot_id'), allow_unknown=selection.get('allow_unknown'))
+        if lot:
+            usage=connection.execute("""SELECT id FROM qc_reagent_lot_usage WHERE system_id=? AND reagent_lot_id=?
+                AND effective_at<=? ORDER BY effective_at DESC,id DESC LIMIT 1""",(system_id,lot['id'],timestamp(test_time))).fetchone()
     target=selection.get('target_profile_id')
     if provenance=='recorded' and method in ('lj','zscore') and target is None and any(level.get('target_source','building')!='building' for level in source.get('levels',[])):
         raise ValueError('请先在项目管理的均值和标准差管理中确认全部水平参数、依据、确认人及生效时间。')
@@ -402,7 +451,7 @@ def append_evaluation(method,result_id,payload,reason='current_review'):
         if policy:
             from copy import deepcopy
             payload = deepcopy(payload)
-            target = payload.get('result', payload)
+            target = payload.get('run', payload.get('result', payload)) if method == 'zscore' else payload.get('result', payload)
             if method == 'zscore':
                 annotated = annotate_zscore_runs([target], policy)[0]
                 target['level_results'] = annotated.get('level_results', [])
@@ -417,8 +466,9 @@ def append_evaluation(method,result_id,payload,reason='current_review'):
             return
         if previous is None:
             reason='recorded' if context['provenance']=='recorded' else 'migration_review' if context['provenance'].startswith('migration') else 'instant_transfer_review'
-        c.execute('''INSERT INTO qc_result_evaluations(context_id,evaluation_json,reason,previous_id) VALUES(?,?,?,?)''',
-            (context[0],data,reason,previous['id'] if previous else None))
+        c.execute('''INSERT INTO qc_result_evaluations(context_id,evaluation_json,reason,previous_id,algorithm_version)
+            VALUES(?,?,?,?,?)''', (context[0], data, reason, previous['id'] if previous else None,
+                'Westgard-retest-1' if reason == 'retest_review' else 'V1.2-existing-rules'))
 
 
 def backfill_result_contexts():

@@ -8,6 +8,7 @@ from uuid import uuid4
 import pandas as pd
 
 from services.search_service import filter_frame
+from services.unit_symbols import normalize_unit
 from database import get_connection, atomic_write
 
 
@@ -146,6 +147,13 @@ def list_manufacturers(include_disabled=False, *, category=None):
     return frame
 
 
+def _check_unit_symbol(connection, symbol, *, exclude_id=None):
+    key = normalize_unit(symbol)
+    for row in connection.execute("SELECT id, symbol FROM md_units WHERE is_disabled=0"):
+        if row['id'] != exclude_id and normalize_unit(row['symbol']) == key:
+            raise ValueError(f"已存在同符号的启用单位（{row['symbol']}），请直接选择。")
+
+
 def create_unit(
     *,
     symbol: str,
@@ -155,23 +163,21 @@ def create_unit(
     notes: str = "",
 ) -> int:
     cleaned_symbol = _clean_required(symbol, "单位符号")
-    return _execute_insert(
-        """
-        INSERT INTO md_units (
-            uid, origin_type, symbol, unit_name, ucum_code, quantity_kind, notes
+    with atomic_write() as connection:
+        _check_unit_symbol(connection, cleaned_symbol)
+        return _execute_insert(
+            """
+            INSERT INTO md_units (
+                uid, origin_type, symbol, unit_name, ucum_code, quantity_kind, notes
+            )
+            VALUES (?, 'hospital', ?, ?, ?, ?, ?)
+            """,
+            (
+                _new_uid(), cleaned_symbol, _clean_optional(unit_name),
+                _clean_optional(ucum_code), _clean_optional(quantity_kind), _clean_optional(notes),
+            ),
+            "已存在同符号的启用单位。",
         )
-        VALUES (?, 'hospital', ?, ?, ?, ?, ?)
-        """,
-        (
-            _new_uid(),
-            cleaned_symbol,
-            _clean_optional(unit_name),
-            _clean_optional(ucum_code),
-            _clean_optional(quantity_kind),
-            _clean_optional(notes),
-        ),
-        "已存在同符号的启用单位。",
-    )
 
 
 def list_units(include_disabled: bool = False) -> pd.DataFrame:
@@ -277,6 +283,7 @@ def list_test_items(include_disabled: bool = False, query: str = "") -> pd.DataF
             items.abbreviation,
             items.category_name,
             items.specimen_type,
+            items.default_unit_id,
             units.symbol AS default_unit,
             (SELECT group_concat(alias_text, ' ') FROM md_aliases
              WHERE entity_type='test_item' AND entity_id=items.id AND is_disabled=0) AS aliases,
@@ -807,13 +814,16 @@ def set_master_entity_disabled(
         raise ValueError("不支持的基础资料类型。")
     cleaned_reason = _clean_optional(reason)
     try:
-        with get_connection() as connection:
+        with atomic_write() as connection:
             row = connection.execute(
                 f"SELECT id FROM {table_name} WHERE id = ?",
                 (int(entity_id),),
             ).fetchone()
             if row is None:
                 raise ValueError("未找到要维护的基础资料。")
+            if not is_disabled and entity_type == 'unit':
+                symbol = connection.execute('SELECT symbol FROM md_units WHERE id=?', (entity_id,)).fetchone()[0]
+                _check_unit_symbol(connection, symbol, exclude_id=entity_id)
             if not is_disabled and entity_type in ('instrument_model', 'reagent', 'qc_material'):
                 manufacturer_id = connection.execute(f'SELECT manufacturer_id FROM {table_name} WHERE id=?', (int(entity_id),)).fetchone()[0]
                 require_manufacturer_category(connection, manufacturer_id, 'instrument' if entity_type == 'instrument_model' else entity_type)

@@ -109,6 +109,32 @@ def _choice(ctx, field, label, frame, label_fields, *, disabled=False, optional=
         '｜'.join(str(rows[value].get(f) or '') for f in label_fields if rows[value].get(f)))
 
 
+def _render_item_unit(ctx, tests, previous_item, units):
+    from services.quality_applicability_service import item_unit_choices
+    from services.unit_symbols import normalize_unit
+    from ui.required_fields import required_field
+    draft = ctx['draft']
+    item_id = draft.get('test_item_id')
+    item = next((row for row in tests.to_dict('records') if row['id'] == item_id), None)
+    records = units.to_dict('records')
+    default_id, suggestions = (item_unit_choices(item, records, draft.get('input_value_type', 'raw'))
+                               if item else (None, ()))
+    tracked = ctx.get('unit_for_test_id', previous_item)
+    if tracked != item_id:
+        # An explicit choice belongs to the previous analyte. Preserve choices
+        # across ordinary reruns, inline registrations and reopened drafts.
+        draft['unit_id'] = default_id
+        st.session_state[_key(ctx, 'unit_id')] = default_id
+    ctx['unit_for_test_id'] = item_id
+    with required_field(_key(ctx, 'unit_id'), missing=not st.session_state.get(_key(ctx, 'unit_id')),
+                        message='请选择单位。'):
+        _choice(ctx, 'unit_id', '单位 *', units, ['symbol', 'unit_name'])
+    selected = next((r['symbol'] for r in records if r['id'] == draft.get('unit_id')), None)
+    if suggestions and (not selected or normalize_unit(selected) not in {normalize_unit(v) for v in suggestions}):
+        st.caption('该检验项目的质量标准列有 ' + '、'.join(suggestions) + '，请按检测方法核对单位。')
+    return item
+
+
 def _qc_choices(ctx, *, defaults=False):
     draft = ctx['draft']
     field = 'default_qc_method' if defaults else 'qc_method'
@@ -356,11 +382,13 @@ def _render_item_form(ctx):
     from ui.qc_product_choice import render_pending_product_relation_notice
     st.subheader('编辑检验项目' if ctx['item_id'] else '添加检验项目')
     st.caption(ctx['template_name'])
-    _choice(ctx, 'test_item_id', '检验项目 *', list_test_items(include_disabled=True), ['chinese_name', 'abbreviation', 'aliases'])
+    tests = list_test_items(include_disabled=True)
+    previous_item = ctx['draft'].get('test_item_id')
+    _choice(ctx, 'test_item_id', '检验项目 *', tests, ['chinese_name', 'abbreviation', 'aliases'])
     left, right = st.columns(2)
     with left:
         _choice(ctx, 'method_id', '方法学 *', list_methods(include_disabled=True), ['method_name'])
-        _choice(ctx, 'unit_id', '单位 *', list_units(include_disabled=True), ['symbol', 'unit_name'])
+        _render_item_unit(ctx, tests, previous_item, list_units(include_disabled=True))
     with right:
         _choice(ctx, 'reagent_id', '试剂 *', list_reagents(include_disabled=True), ['generic_name', 'trade_name'])
         ctx['draft']['input_value_type'] = st.selectbox('输入值类型', list(INPUT_VALUE_TYPE_LABELS),
@@ -515,6 +543,13 @@ def _render_panel_source(ctx, template, options):
         _finish()
     if preview.button('预览整组带入', type='primary', disabled=not candidates or registration_open, key='panel_source_preview'):
         try:
+            if source in ('选择检验项目', '质控品适用检验项目') and defaults.get('unit_id') is None:
+                from services.master_data_service import list_units
+                from services.quality_applicability_service import item_unit_choices
+                units = list_units().to_dict('records')
+                by_id = {row['id']: row for row in tests.to_dict('records')}
+                for row in candidates:
+                    row['unit_id'], _ = item_unit_choices(by_id[row['test_item_id']], units, row['input_value_type'])
             prepared = preview_panel_items(ctx['template_id'], candidates, expected_revision=ctx['revision'])
             if prepared['errors']:
                 raise ValueError('\n'.join(prepared['errors']))

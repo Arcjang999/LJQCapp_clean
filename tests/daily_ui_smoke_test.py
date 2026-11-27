@@ -284,6 +284,54 @@ class DailyUITest(unittest.TestCase):
         self.assertEqual(next(widget for widget in app.get('date_time_input') if widget.key==f'daily_test_time_{token}').value,datetime(2026,9,28,10,22))
         self.assertEqual(before,self.dump())
 
+    def test_file_reagent_is_resolved_at_file_time_and_preserved_when_applied(self):
+        from services.lot_lifecycle_service import create_reagent_lot, record_lot_verification
+        draft = self.draft(True)
+        item = draft['context']['items'][0]
+        draft['selected'] = [item['row_key']]
+        later = create_reagent_lot(reagent_id=self.fixture['data']['reagent_id'], lot_no='LATER-LOT', expiry_date='2099-01-01')
+        record_lot_verification(template_item_id=item['template_item_id'], system_id=item['system_id'],
+            reagent_lot_id=later, conclusion='pass', evidence='批号验证', confirmed_by='测试', confirmed_at='2026-09-29 10:00:00')
+        book = xlsx_bytes_to_dataframes(files.export_daily_workbook(draft))
+        book['常规质控结果']['实际试剂批号'] = 'LATER-LOT'
+        self.assertFalse(files.preview_daily_workbook(dataframes_to_xlsx_bytes(book), draft)['valid'])
+        book['常规质控结果']['检测时间'] = '2026-09-29 10:00:00'
+        checked = files.preview_daily_workbook(dataframes_to_xlsx_bytes(book), draft)
+        self.assertTrue(checked['valid'], checked['errors'])
+        files.apply_daily_workbook(draft, checked)
+        self.assertEqual(later, draft['reagents'][item['row_key']])
+        self.assertIn(later, [r['id'] for r in draft['context']['items'][0]['reagent_options']])
+
+    def test_register_return_reloads_lots_keeps_values_and_reviews_actual_selection(self):
+        from services.lot_lifecycle_service import create_reagent_lot, record_lot_verification
+        item = self.context()['items'][0]
+        key = item['row_key']
+        with db.get_connection() as c:
+            c.execute("UPDATE qc_lot_verifications SET conclusion='fail' WHERE system_id=?", (item['system_id'],))
+        app = self.app(True)
+        draft = app.session_state['daily_draft']
+        values = deepcopy(draft['values'])
+        app.multiselect(key='entry_selected_' + draft['draft_id']).set_value([key]).run()
+        self.click(app, '检查本组结果')
+        self.assertEqual(1, sum('最近一次验证未通过' in error.value for error in app.error))
+        app.button(key='entry_setup_' + key + '_reagent').click().run()
+        second = create_reagent_lot(reagent_id=self.fixture['data']['reagent_id'], lot_no='ACTUAL-LOT', expiry_date='2100-12-31')
+        record_lot_verification(template_item_id=item['template_item_id'], system_id=item['system_id'],
+            reagent_lot_id=second, conclusion='pass', evidence='新批号验证', confirmed_by='测试', confirmed_at='2026-09-02')
+        self.click(app, '返回日常录入')
+        self.assertEqual(values, app.session_state['daily_draft']['values'])
+        widget = app.selectbox(key='entry_reagent_' + draft['draft_id'] + '_' + key)
+        self.assertIsNone(widget.value)
+        widget.set_value(second).run()
+        self.click(app, '检查本组结果')
+        review = next(frame.value for frame in app.dataframe if '确认保存的实际批号' in frame.value.columns)
+        self.assertEqual(['ACTUAL-LOT'], review['确认保存的实际批号'].tolist())
+        self.click(app, '确认保存整组')
+        receipt = app.session_state['daily_draft']['receipt']
+        with db.read_snapshot() as c:
+            actual = c.execute('SELECT reagent_lot_id FROM qc_result_contexts WHERE id=?', (receipt['items'][0]['context_id'],)).fetchone()[0]
+        self.assertEqual(second, actual)
+
     def test_file_one_run_cannot_mix_two_individually_valid_reagents(self):
         from services.lot_lifecycle_service import create_reagent_lot,record_lot_verification
         item=next(i for i in self.context()['items'] if i['qc_method']=='zscore')

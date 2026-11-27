@@ -105,7 +105,11 @@ def _details(context):
     else:
         st.metric(label, f"{float(row['value']):.4f}")
     evaluation = context.get('evaluation') or {}
-    judged = evaluation.get('result', evaluation)
+    judged = evaluation.get('result', evaluation.get('run', evaluation))
+    if context.get('retest_review_changed'):
+        from ui.traceability import STATUS_LABELS
+        status = judged.get('run_status', judged.get('status', '待判读'))
+        st.caption(f"按已关联复测复核后的判读：{STATUS_LABELS.get(status, status)}")
     ct = judged.get('ct_evaluation') or {}
     if ct.get('enabled'):
         from ui.common import render_latest_analysis_card

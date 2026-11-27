@@ -1,4 +1,4 @@
-"""Versioned handling of abnormal QC results; never calculates or edits QC results.
+"""Versioned handling of abnormal QC results and their linked retests.
 
 Read operations use a read-only SQLite connection and never materialize contexts,
 systems or evaluations. A handling revision freezes the selected evidence; latest
@@ -10,7 +10,6 @@ from contextlib import contextmanager
 from datetime import datetime
 from hashlib import sha256
 import json
-import sqlite3
 from zoneinfo import ZoneInfo
 
 import database
@@ -80,14 +79,9 @@ def _time(value):
 
 @contextmanager
 def _reader():
-    # A missing file must not trigger get_connection's legacy migration behavior.
-    connection = sqlite3.connect(database.get_db_path().resolve().as_uri() + '?mode=ro', uri=True)
-    connection.row_factory = sqlite3.Row
-    try:
-        connection.execute('BEGIN')
+    # Pin nested rule and target-profile reads to the same immutable snapshot.
+    with database.read_snapshot() as connection:
         yield connection
-    finally:
-        connection.close()
 
 
 def _row(connection, sql, args=()):
@@ -132,7 +126,7 @@ def _identity(connection, config, missing):
     return system['id'], expected
 
 
-def _snapshot(connection, source_type, source_id):
+def _snapshot(connection, source_type, source_id, *, review_cache=None):
     if source_type not in SOURCE_TABLES:
         raise ValueError('该记录不适用于此失控处理入口。')
     source_id = _positive_id(source_id)
@@ -160,6 +154,9 @@ def _snapshot(connection, source_type, source_id):
             missing.append({'field': key, 'reason': '原记录未保存'})
     payload = _decode(evaluation['evaluation_json'], {}) if evaluation else {}
     if evaluation:
+        from services.retest_history_service import current_evaluation
+        payload = current_evaluation(connection, method, source_id, payload, batch_id=result['batch_id'],
+                                     review_cache={} if review_cache is None else review_cache)
         evaluation['payload'] = payload
     system_id, system_identity = _identity(connection, config, missing)
     batch = _row(connection, 'SELECT project_id FROM batches WHERE id=?', (result['batch_id'],))
@@ -269,9 +266,23 @@ def _get_event(connection, event_id, revision_no=None):
     return event
 
 
+def _live_event_source(connection, event, cache=None):
+    # An archive may contain the handling evidence without its original live source.
+    try:
+        return _snapshot(connection, event['source_type'], event['source_id'], review_cache=cache)
+    except ValueError:
+        return None
+
+
 def get_event(event_id, revision_no=None):
     with _reader() as connection:
-        return _get_event(connection, event_id, revision_no)
+        event = _get_event(connection, event_id, revision_no)
+        if revision_no is None:
+            current = _live_event_source(connection, event)
+            if current:
+                event['current_classification'] = current['classification']
+                event['current_rule_names'] = current['rule_names']
+        return event
 
 
 def _request(connection, request_id, payload):
@@ -343,12 +354,12 @@ def _differences(origin, retest):
     return items
 
 
-def _validate_retest(connection, origin, source_type, source_id):
+def _validate_retest(connection, origin, source_type, source_id, *, review_cache=None):
     if source_type != origin['source_type']:
         raise ValueError('复测必须使用同一检测方法的完整记录。')
     if _positive_id(source_id) == origin['source_id']:
         raise ValueError('原检测不能关联为自身复测。')
-    retest = _snapshot(connection, source_type, source_id)
+    retest = _snapshot(connection, source_type, source_id, review_cache=review_cache)
     if not origin['system_id'] or not retest['system_id']:
         raise ValueError('检测时的仪器或方法资料不完整，暂不能关联复测。请核对原检测和复测的检验记录。')
     if origin['system_id'] != retest['system_id'] or origin['system_identity'] != retest['system_identity']:
@@ -372,10 +383,11 @@ def list_retest_candidates(event_id):
     with _reader() as connection:
         event = _get_event(connection, event_id)
         origin, candidates = event['origin_snapshot'], []
+        cache = {}
         table = SOURCE_TABLES[event['source_type']][0]
         for row in connection.execute(f'SELECT id FROM {table} ORDER BY test_time,id'):
             try:
-                snapshot, differences = _validate_retest(connection, origin, event['source_type'], row['id'])
+                snapshot, differences = _validate_retest(connection, origin, event['source_type'], row['id'], review_cache=cache)
             except ValueError:
                 continue
             candidates.append({'source_type': snapshot['source_type'], 'source_id': snapshot['source_id'],
@@ -384,6 +396,45 @@ def list_retest_candidates(event_id):
                                'snapshot': snapshot, 'differences': differences,
                                'requires_difference_reason': bool(differences)})
         return candidates
+
+
+def _review_links(connection, event, selected_ids, *, persist=False):
+    from services.retest_history_service import exclusions_for_results, review
+    origin = event['origin_snapshot']
+    method, batch_id = origin['qc_method'], origin['batch_id']
+    older = exclusions_for_results(connection, method, batch_id)
+    proposed = exclusions_for_results(connection, method, batch_id,
+                                      override=(event['event_id'], selected_ids))
+    # An explicitly removed retest gets a fresh comparison under current run scoping.
+    changed = {key for key in older.keys() | proposed.keys() if older.get(key) != proposed.get(key)}
+    changed.update(older.targets ^ proposed.targets)
+    proposed.targets.update(older.targets)
+    if persist and event['retest_refs'] and not event['content'].get('retest_review_version'):
+        # Explicitly saving an old handling case also records its effective results.
+        changed.update(k for k, excluded in proposed.items() if origin['source_id'] in excluded)
+    affected = changed | {key for key in selected_ids if key in proposed}
+    targets = review(connection, method, batch_id, proposed, affected, persist=persist)
+    return {(method, batch_id): targets}, affected
+
+
+def preview_retests(event_id, selected_ids):
+    """Preview a proposed set of links without saving results or a handling revision."""
+    selected_ids = {_positive_id(value) for value in selected_ids}
+    if not selected_ids:
+        return {}
+    with _reader() as connection:
+        event = _get_event(connection, event_id)
+        cache, affected = _review_links(connection, event, selected_ids)
+        source = event['source_type']
+        origin = event['origin_snapshot']
+        method, batch_id = origin['qc_method'], origin['batch_id']
+        result = {}
+        for ident in selected_ids:
+            snap, _ = _validate_retest(connection, origin, source, ident, review_cache=cache)
+            if ident in affected and ident not in cache[method, batch_id]:
+                snap['review_unavailable'] = True
+            result[ident] = snap
+        return result
 
 
 def _normalize_content(content):
@@ -473,15 +524,27 @@ def save_handling(event_id, expected_revision_no, request_id, action, content, a
         new_refs = {(x['source_type'], x['source_id']) for x in content['retest_refs']}
         if old_refs - new_refs and not change_reason:
             raise ValueError('移除已关联复测时，请填写变更原因。')
-        links = []
+        cache = {}
         for ref in content['retest_refs']:
-            snapshot, differences = _validate_retest(connection, event['origin_snapshot'], ref['source_type'], ref['source_id'])
-            if action == 'confirm':
-                previous_link = next(x for x in event['retest_refs'] if x['source_type'] == ref['source_type'] and x['source_id'] == ref['source_id'])
-                if previous_link['origin_evaluation_id'] != snapshot['origin_evaluation_id']:
-                    raise ValueError('复测判读已更新，请先退回核对后重新提交确认。')
+            snapshot, differences = _validate_retest(connection, event['origin_snapshot'], ref['source_type'],
+                                                      ref['source_id'], review_cache=cache)
             if differences and not ref['difference_reason']:
                 raise ValueError('复测的材料批号、参数或未记录资料有差异，请填写差异说明。')
+            if action == 'confirm':
+                prior = next(x for x in event['retest_refs'] if x['source_type'] == ref['source_type'] and x['source_id'] == ref['source_id'])
+                frozen = prior['snapshot']
+                if (prior['origin_evaluation_id'] != snapshot['origin_evaluation_id']
+                        or frozen['classification'] != snapshot['classification'] or frozen['rule_names'] != snapshot['rule_names']):
+                    raise ValueError('复测判读已更新，请先退回核对后重新提交确认。')
+        if old_refs or new_refs:
+            cache, affected = _review_links(connection, event, {ident for _, ident in new_refs}, persist=True)
+            content['retest_review_version'] = 1
+        links = []
+        for ref in content['retest_refs']:
+            snapshot, differences = _validate_retest(connection, event['origin_snapshot'], ref['source_type'],
+                                                      ref['source_id'], review_cache=cache)
+            if ref['source_id'] in affected and ref['source_id'] not in cache.get((snapshot['qc_method'], snapshot['batch_id']), {}):
+                snapshot['review_unavailable'] = True
             links.append({**ref, 'snapshot': snapshot, 'differences': differences})
         if content['attachment_ids']:
             from services.out_of_control_attachment_service import validate_attachment_ids
@@ -568,12 +631,18 @@ def list_pending(start_date=None, end_date=None, project_id=None, instrument_id=
     with _reader() as connection:
         events = {_key['source_type'] + ':' + str(_key['source_id']): _get_event(connection, _key['id'])
                   for _key in connection.execute('SELECT id,source_type,source_id FROM qc_ooc_events')}
-        rows = [_list_row(event['origin_snapshot'], event) for event in events.values()]
+        cache = {}
+        rows = []
+        for event in events.values():
+            item = _list_row(event['origin_snapshot'], event)
+            current = _live_event_source(connection, event, cache)
+            item['current_classification'] = current['classification'] if current else None
+            rows.append(item)
         for source_type, (table, _, _) in SOURCE_TABLES.items():
             for source_row in connection.execute(f'SELECT id FROM {table} ORDER BY test_time,id'):
                 if f"{source_type}:{source_row['id']}" in events:
                     continue
-                snapshot = _snapshot(connection, source_type, source_row['id'])
+                snapshot = _snapshot(connection, source_type, source_row['id'], review_cache=cache)
                 if snapshot['phase'] == 'building':
                     continue
                 if snapshot['phase'] == 'unknown' or snapshot['classification'] is None or not snapshot['levels_complete']:

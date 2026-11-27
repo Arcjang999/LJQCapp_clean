@@ -64,10 +64,7 @@ RULE_PROMPT = {
         "\u8fde\u7eed\u4e24\u4e2a\u7ed3\u679c\u540c\u4fa7\u8d85\u8fc7 \u00b12SD\uff0c"
         "\u63d0\u793a\u7cfb\u7edf\u8bef\u5dee\uff0c\u5efa\u8bae\u68c0\u67e5\u6821\u51c6\u3001\u8bd5\u5242\u6279\u6b21\u53d8\u5316\u548c\u4eea\u5668\u6f02\u79fb\u3002"
     ),
-    "R_4s": (
-        "\u76f8\u90bb\u4e24\u4e2a\u7ed3\u679c\u5dee\u503c\u8d85\u8fc7 4SD\uff0c"
-        "\u63d0\u793a\u968f\u673a\u8bef\u5dee\uff0c\u5efa\u8bae\u68c0\u67e5\u79fb\u6db2\u3001\u6c14\u6ce1\u3001\u77ac\u65f6\u4eea\u5668\u5f02\u5e38\u3002"
-    ),
+    "R_4s": "同一分析批内的两个结果相差超过 4SD，提示随机误差；请核对移液、气泡及仪器状态。",
     "4_1s": (
         "\u8fde\u7eed\u56db\u4e2a\u7ed3\u679c\u540c\u4fa7\u8d85\u8fc7 \u00b11SD\uff0c"
         "\u63d0\u793a\u7cfb\u7edf\u504f\u79fb\uff0c\u5efa\u8bae\u68c0\u67e5\u6821\u51c6\u72b6\u6001\u548c\u7cfb\u7edf\u7a33\u5b9a\u6027\u3002"
@@ -368,6 +365,7 @@ def _calculate_versioned_lj(results_df,target_count):
         frame['effective_sequence']=pd.NA;frame['z']=(frame['value']-float(level['mean']))/float(level['sd'])
         frame['status']='符合质控';frame['rule_hits']='';frame['error_type']='无';frame['analysis_prompt']=''
         frame['target_mean_used']=float(level['mean']);frame['target_sd_used']=float(level['sd'])
+        frame.attrs.update(results_df.attrs)
         _apply_westgard_rules(frame,pd.Series(True,index=frame.index))
         latest_stats={**building_stats,'mean':float(level['mean']),'sd':float(level['sd']),
             'cv':calculate_cv_percent(level['mean'], level['sd']),
@@ -570,7 +568,22 @@ def keep_lj_building_result(result_id: int) -> tuple[pd.DataFrame, dict]:
 def _apply_westgard_rules(dataframe: pd.DataFrame, formal_mask: pd.Series) -> None:
     formal_indices = dataframe.index[formal_mask].tolist()
 
+    exclusions = dataframe.attrs.get("retest_exclusions", {})
+    legacy = dataframe.attrs.get("legacy_r4s_ids", set())
+    # Nine prior eligible results suffice for the longest single-level rule.
+    ids = dataframe["id"].to_dict() if "id" in dataframe else {i: i for i in formal_indices}
+    runs = dataframe["analytical_run_id"].dropna().to_dict() if "analytical_run_id" in dataframe else {}
+    run_results = {}
     for position, dataframe_index in enumerate(formal_indices):
+        excluded = exclusions.get(ids[dataframe_index], ())
+        previous = []
+        for offset in range(position - 1, -1, -1):
+            candidate = formal_indices[offset]
+            if ids[candidate] not in excluded:
+                previous.append(candidate)
+                if len(previous) == 9:
+                    break
+
         current_z = float(dataframe.at[dataframe_index, "z"])
         rule_hits: list[str] = []
 
@@ -579,20 +592,31 @@ def _apply_westgard_rules(dataframe: pd.DataFrame, formal_mask: pd.Series) -> No
         elif abs(current_z) > 2:
             rule_hits.append("1_2s")
 
-        if position >= 1:
-            previous_z = float(dataframe.at[formal_indices[position - 1], "z"])
+        if previous:
+            previous_z = float(dataframe.at[previous[0], "z"])
             if abs(current_z) > 2 and abs(previous_z) > 2 and current_z * previous_z > 0:
                 rule_hits.append("2_2s")
-            if abs(current_z - previous_z) > 4:
-                rule_hits.append("R_4s")
+        # Legacy judgments retain their original pair until it is superseded.
+        frozen_pair = (previous and ids[dataframe_index] in legacy
+                       and ids[dataframe_index] not in getattr(exclusions, 'targets', ())
+                       and previous[0] == formal_indices[position - 1]
+                       and abs(current_z - previous_z) > 4)
+        analytical_run = runs.get(dataframe_index)
+        within_run = False
+        if analytical_run not in (None, ""):
+            readings = run_results.setdefault(analytical_run, [])
+            within_run = any(abs(current_z - z) > 4 for ident, z in readings if ident not in excluded)
+            readings.append((ids[dataframe_index], current_z))
+        if frozen_pair or within_run:
+            rule_hits.append("R_4s")
 
-        if position >= 3:
-            last_four = [float(dataframe.at[index, "z"]) for index in formal_indices[position - 3 : position + 1]]
+        if len(previous) >= 3:
+            last_four = [current_z, *(float(dataframe.at[i, "z"]) for i in previous[:3])]
             if all(abs(value) > 1 for value in last_four) and _same_side(last_four):
                 rule_hits.append("4_1s")
 
-        if position >= 9:
-            last_ten = [float(dataframe.at[index, "z"]) for index in formal_indices[position - 9 : position + 1]]
+        if len(previous) >= 9:
+            last_ten = [current_z, *(float(dataframe.at[i, "z"]) for i in previous)]
             if _same_side(last_ten):
                 rule_hits.append("10x")
 

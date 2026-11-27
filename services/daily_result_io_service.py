@@ -9,6 +9,8 @@ from zipfile import ZipFile, ZIP_DEFLATED
 import xml.etree.ElementTree as ET
 from services.export_utils import dataframes_to_xlsx_bytes,xlsx_bytes_to_dataframes
 from services.daily_draft_service import draft_rows
+from services.daily_context_service import get_daily_context
+from services.time_service import validate_detection_time
 from services.value_type_service import get_input_value_type_label
 
 COLUMNS=['仪器','项目','检验项目','实际质控品批号','水平','实际试剂批号','检测时间','检测人','检测值','输入类型','记录用途','备注']
@@ -55,8 +57,19 @@ def preview_daily_workbook(data,draft):
         if json.loads(metadata[0][1])!=draft['context']['selection']:raise ValueError('文件与当前仪器、质控品或实际批次不一致。')
         data_rows=[list(sheet.columns)]+sheet.values.tolist()
         if list(data_rows[0])!=COLUMNS:raise ValueError('表头或列数发生变化，请使用原模板。')
-        rows=draft_rows(draft,selected_only=True)
-        by_key={r['key']:r for r in rows};seen=set();times=set();operators=set();item_notes={};item_reagents={}
+        file_times = {str(values[6] or '') for values in data_rows[1:] if len(values) == len(COLUMNS)}
+        if len(file_times) != 1 or not next(iter(file_times)):
+            raise ValueError('本次整组须填写同一有效检测时间。')
+        try:
+            when = validate_detection_time(next(iter(file_times)))
+        except (TypeError, ValueError) as exc:
+            return {'valid':False, 'errors':[f'第{line}行：{exc}' for line in range(2, len(data_rows) + 1)],
+                    'rows':[], 'file_hash':digest}
+        context = draft['context']
+        if when != validate_detection_time(context['test_time']):
+            context = get_daily_context(test_time=when, **context['selection'])
+        rows=draft_rows({**draft, 'context': context},selected_only=True)
+        by_key={r['key']:r for r in rows};seen=set();operators=set();item_notes={};item_reagents={}
         if len(data_rows)-1!=len(rows) or len(metadata)-1!=len(rows):errors.append('文件行数与当前整组项目及全部水平不一致。')
         for line,values in enumerate(data_rows[1:],2):
             if len(values)!=len(COLUMNS):errors.append(f'第{line}行列数不一致。');continue
@@ -68,10 +81,13 @@ def preview_daily_workbook(data,draft):
                 errors.append(f'第{line}行项目、尺度或单位不一致。')
             for index in (0,1,2,3,4,9,10):
                 if str(values[index] or '')!=str(expected[index] or ''):errors.append(f'第{line}行{COLUMNS[index]}不一致，请在原配置入口核对。')
-            reagent=[r for r in item.get('reagent_options',[]) if r['lot_no']==str(values[5] or '')]
-            if len(reagent)!=1:errors.append(f'第{line}行实际试剂批号无法唯一对应可用批号。')
-            when=str(values[6] or '')
-            operator=str(values[7] or '').strip();times.add(when);operators.add(operator)
+            label=str(values[5] or '').strip()
+            reagent=[r for r in item.get('reagent_options',[]) if r['lot_no']==label]
+            if label and len(reagent)!=1:
+                errors.append(f'第{line}行实际试剂批号无法唯一对应可用批号。')
+            elif not label and item.get('reagent_required', bool(item.get('reagent_options'))):
+                errors.append(f"第{line}行：" + (item.get('reagent_unavailable') or '请填写本次实际使用的试剂批号。'))
+            operator=str(values[7] or '').strip();operators.add(operator)
             note=str(values[11] or '');ik=str(item['lot_config_item_id'])
             if ik in item_notes and item_notes[ik]!=note:errors.append(f'第{line}行同一多水平检测的备注不一致。')
             item_notes[ik]=note
@@ -86,19 +102,10 @@ def preview_daily_workbook(data,draft):
                             'note':note,'reagent_lot_id':reagent_id,
                             'test_item_name':item['test_item_name'],'level_name':level.get('level_name','')})
         if seen!=set(by_key):errors.append('文件缺少完整项目或质控水平。')
-        if len(times)!=1 or not next(iter(times),''):errors.append('本次整组须填写同一有效检测时间。')
-        if len(times)==1:
-            from services.time_service import validate_detection_time
-            try:
-                when = validate_detection_time(next(iter(times)))
-                times = {when}
-            except (ValueError,TypeError) as exc:
-                for row in changes:
-                    errors.append(f"第{row['line']}行：" + (str(exc) if isinstance(exc,ValueError) else '检测时间格式无效，请按年-月-日 时:分:秒填写。'))
         if len(operators)!=1 or not next(iter(operators),''):errors.append('本次整组须填写同一检测人。')
         return {'valid':not errors,'errors':errors,'rows':changes,'file_hash':digest,
                 'context_revision':draft['context']['context_revision'],'selected':list(draft['selected']),
-                'test_time':next(iter(times),'') if len(times)==1 else '', 'operator':next(iter(operators),'') if len(operators)==1 else ''}
+                'context':context, 'test_time':when, 'operator':next(iter(operators),'') if len(operators)==1 else ''}
     except Exception as exc:
         return {'valid':False,'errors':[str(exc) if isinstance(exc,ValueError) else '无法读取结果文件，请检查是否为本页模板。'],'rows':[],'file_hash':digest}
 
@@ -107,8 +114,8 @@ def apply_daily_workbook(draft,preview):
     if not preview['valid']:raise ValueError('请修正文件问题后重新预览。')
     if preview.get('context_revision')!=draft['context']['context_revision'] or preview.get('selected')!=draft['selected']:
         raise ValueError('本组项目或材料已变化，请重新预览结果文件。')
-    from services.time_service import validate_detection_time
     validate_detection_time(preview['test_time'])
+    draft['context'] = preview['context']
     for row in preview['rows']:
         draft['values'][row['key']]=row['value'];key=row['key'].split(':')[0]
         draft['notes'][key]=row['note'];draft['reagents'][key]=row['reagent_lot_id']

@@ -62,6 +62,32 @@ def save(data, token='request-1'):
 
 
 class LabPreparationTests(unittest.TestCase):
+    def test_unit_symbols_reuse_aliases_and_preserve_case_in_project_defaults(self):
+        with TemporaryDatabaseContext():
+            sheets = xlsx_bytes_to_dataframes(build_lab_preparation_template())
+            with db.read_snapshot() as connection:
+                micro = connection.execute("SELECT id, uid FROM md_units WHERE symbol='μmol/L'").fetchone()
+            sheets['计量单位'] = pd.DataFrame([
+                ['micro', micro['uid'], 'µmol/L', '', ''],
+                ['custom', '', 'µkat/mL', '', ''], ['custom-alias', '', 'ukat/mL', '', ''],
+                ['small', '', 'mU/L', '', ''], ['large', '', 'MU/L', '', ''],
+            ], columns=PREPARATION_SHEETS['计量单位'])
+            sheets['检验项目'] = pd.DataFrame([
+                ['item', '', '新检验项目', '', '', 'custom-alias'],
+            ], columns=PREPARATION_SHEETS['检验项目'])
+            result = save(dataframes_to_xlsx_bytes(sheets))
+            ids = {row['清单编号']: row['record_id'] for row in result['saved_rows']}
+            self.assertEqual(micro['id'], ids['micro'])
+            self.assertEqual(ids['custom'], ids['custom-alias'])
+            self.assertNotEqual(ids['small'], ids['large'])
+            with db.read_snapshot() as connection:
+                default = connection.execute('SELECT default_unit_id FROM md_test_items WHERE id=?',
+                                             (ids['item'],)).fetchone()[0]
+                self.assertEqual(ids['custom'], default)
+            sheets['计量单位'].loc[0, '单位符号'] = 'mmol/L'
+            review = prepare_lab_preparation(dataframes_to_xlsx_bytes(sheets))
+            self.assertTrue(review['summary']['has_blocking_errors'])
+
     def test_blank_template_has_no_customer_data_and_preview_does_not_write(self):
         with TemporaryDatabaseContext():
             initialize_receipts()

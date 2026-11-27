@@ -87,7 +87,7 @@ class ZhenjiangPhaseOneIntegration(unittest.TestCase):
             for method, count in METHODS:
                 values = dict(scope, template_name='第一批隔离贯通-' + method,
                     qc_material_id=ids['Q1'], unit_id=ids['U1'], qc_method=method,
-                    input_value_type='raw', level_count=count, target_n=20, cv_limit=None,
+                    input_value_type='raw', level_count=count, target_n=20, cv_limit=None, target_statistics_mode='cumulative',
                     quality_target_source_text='', level_ids=[ids['C1'], ids['C2']][:count],
                     config_name='第一批完整实际材料-' + method, project_group='隔离验收', notes='',
                     product_choice_review=deepcopy(choice))

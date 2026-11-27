@@ -12,6 +12,7 @@ import pandas as pd
 
 from database import atomic_write, get_connection, read_snapshot
 from services.export_utils import dataframes_to_xlsx_bytes, xlsx_bytes_to_dataframes
+from services.unit_symbols import match_unit_record
 from services.master_data_service import (
     create_manufacturer,
     create_method,
@@ -664,8 +665,10 @@ class _ImportResolver:
         self.next_virtual = -1
         self.planned_manufacturer_categories = {}
 
-    def resolve(self, table, uid, key_values, label, factory):
+    def _existing_record(self, table, uid, key_values, label):
         records = self.records[table]
+        if table == 'md_units':
+            return match_unit_record(records, key_values['symbol'], uid=uid)
         identified = next((r for r in records if uid and r['uid'] == uid), None)
         natural = [r for r in records if all(_key(r.get(k)) == _key(v) for k, v in key_values.items())]
         if identified and any(_key(identified.get(k)) != _key(v) for k, v in key_values.items()):
@@ -675,7 +678,10 @@ class _ImportResolver:
             if len(active) != 1 or identified is not None:
                 raise ValueError(f'{label}存在多条同名资料，请使用明确标识。')
             natural = active
-        found = identified or (natural[0] if natural else None)
+        return identified or (natural[0] if natural else None)
+
+    def resolve(self, table, uid, key_values, label, factory):
+        found = self._existing_record(table, uid, key_values, label)
         if found is not None:
             if found['is_disabled']:
                 raise ValueError(f'{label}已停用，请先核对资料。')
@@ -687,7 +693,7 @@ class _ImportResolver:
         else:
             new_id = self.next_virtual
             self.next_virtual -= 1
-        records.append(dict(id=new_id, uid=uid, is_disabled=0, **key_values))
+        self.records[table].append(dict(id=new_id, uid=uid, is_disabled=0, **key_values))
         self.created[label] += 1
         return new_id
 

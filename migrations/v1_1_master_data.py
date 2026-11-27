@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 import sqlite3
 from uuid import uuid4
+
+from migrations.quality_targets import CATALOG_PATH
+from services.unit_symbols import normalize_unit
 
 
 MIGRATION_KEY = "v1_1_master_data_001"
@@ -492,8 +496,9 @@ def _create_indexes(connection: sqlite3.Connection) -> None:
         ON md_manufacturers (LOWER(TRIM(display_name)))
         WHERE is_disabled = 0;
 
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_md_unit_symbol_active
-        ON md_units (LOWER(TRIM(symbol)))
+        DROP INDEX IF EXISTS idx_md_unit_symbol_active;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_md_unit_symbol_exact_active
+        ON md_units (TRIM(symbol))
         WHERE is_disabled = 0;
 
         CREATE UNIQUE INDEX IF NOT EXISTS idx_md_method_name_active
@@ -662,17 +667,36 @@ def _seed_builtin_units(connection: sqlite3.Connection) -> None:
         ("%", "百分比", "%", "ratio", 80),
         ("10^9/L", "十的九次方每升", "10*9/L", "number_concentration", 90),
     ]
+    # The catalog supplies the symbols that its own quality criteria require.
+    # A later catalog can introduce one even before a translated name is added.
+    unit_details = {
+        "μmol/L": ("微摩尔每升", "umol/L", "substance_concentration"),
+        "nmol/L": ("纳摩尔每升", "nmol/L", "substance_concentration"),
+        "pmol/L": ("皮摩尔每升", "pmol/L", "substance_concentration"),
+        "μg/L": ("微克每升", "ug/L", "mass_concentration"),
+        "ng/mL": ("纳克每毫升", "ng/mL", "mass_concentration"),
+        "mmol/mol": ("毫摩尔每摩尔", "mmol/mol", "ratio"),
+        "pH": ("酸碱度", "[pH]", "acidity"),
+        "mmHg": ("毫米汞柱", "mm[Hg]", "pressure"),
+        "mU/L": ("毫单位每升", "mU/L", "catalytic_activity"),
+        "IU/L": ("国际单位每升", "[IU]/L", "biological_activity"),
+        "mIU/L": ("毫国际单位每升", "m[IU]/L", "biological_activity"),
+        "kIU/L": ("千国际单位每升", "k[IU]/L", "biological_activity"),
+        "10^12/L": ("十的十二次方每升", "10*12/L", "number_concentration"),
+        "fL": ("飞升", "fL", "volume"), "pg": ("皮克", "pg", "mass"),
+        "s": ("秒", "s", "time"),
+    }
+    requirements = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))["requirements"]
+    symbols = dict.fromkeys(r["measurement_unit"] for r in requirements if r.get("measurement_unit"))
+    for position, symbol in enumerate(symbols):
+        seeds.append((symbol, *unit_details.get(symbol, ("", "", "")), 100 + position))
+    # Reuse the laboratory's original IDs and respect deliberately disabled units.
+    existing = {normalize_unit(row[0]) for row in connection.execute("SELECT symbol FROM md_units")}
     for symbol, unit_name, ucum_code, quantity_kind, sort_order in seeds:
-        exists = connection.execute(
-            """
-            SELECT id FROM md_units
-            WHERE LOWER(TRIM(symbol)) = LOWER(TRIM(?))
-              AND is_disabled = 0
-            """,
-            (symbol,),
-        ).fetchone()
-        if exists is not None:
+        key = normalize_unit(symbol)
+        if key in existing:
             continue
+        existing.add(key)
         connection.execute(
             """
             INSERT INTO md_units (

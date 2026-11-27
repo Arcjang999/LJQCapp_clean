@@ -76,12 +76,12 @@ def render_result_lot_choice(method,batch_id,test_time,key):
     choices={row['id']:row for row in options['options']}
     if st.session_state.get(choice_key) not in choices:
         st.session_state[choice_key] = None
-    if not choices and not options['revision']:
+    if not options['required']:
         st.caption('当前没有可选的试剂批号，保存时本次批号记为“未记录”。'
                    '需记录实际批号时，请在保存检测前登记批号和验证，再返回选择。')
         return {'expected_revision':options['revision']}
     if not choices:
-        st.info('所填检测时间没有可选的试剂批号。请先核对批号验证的完成时间、结论和效期，再返回选择。')
+        st.info(options['unavailable'])
     lot_id=st.selectbox('本次试剂批号',list(choices),index=None,key=choice_key,
         format_func=lambda i:f"{choices[i]['lot_no']}｜效期 {choices[i]['expiry_date']}",placeholder='请按本次检测实际使用批号选择')
     suggestion=choices.get(options['suggested_lot_id'])

@@ -159,4 +159,12 @@ def render_daily_return():
     if page and not st.session_state.get(page):
         if st.button('返回日常录入' if page=='show_daily_entry_page' else '返回今日总览',key='daily_return'):
             from ui.common import open_global_page
+            draft = st.session_state.get('daily_draft')
+            focus = st.session_state.get('daily_settings_focus') or {}
+            if page == 'show_daily_entry_page' and draft and not draft.get('receipt') and focus.get('settings_target') == 'reagent':
+                from ui.daily_entry import _refresh_context
+                try:
+                    _refresh_context(draft)
+                except ValueError as exc:
+                    draft['errors'] = [str(exc)]
             open_global_page(page)

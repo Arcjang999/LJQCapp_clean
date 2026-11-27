@@ -4,6 +4,7 @@ from io import BytesIO
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile, ZIP_DEFLATED
 
@@ -74,7 +75,8 @@ class ExcelDateTests(unittest.TestCase):
         for date1904 in (False, True):
             with self.subTest(date1904=date1904):
                 workbook = native_dates(export_daily_workbook(original), {'G2'}, when, date1904=date1904)
-                preview = preview_daily_workbook(workbook, original)
+                with patch('services.daily_result_io_service.get_daily_context', return_value={**original['context'], 'test_time': str(when)}):
+                    preview = preview_daily_workbook(workbook, original)
                 self.assertTrue(preview['valid'], preview['errors'])
                 self.assertEqual('2026-09-29 09:15:30', preview['test_time'])
                 target = draft()

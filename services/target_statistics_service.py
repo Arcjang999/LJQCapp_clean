@@ -83,16 +83,17 @@ def _eligible_lj(batch_id):
     return result
 
 
-def _eligible_zscore(connection, batch_id):
-    runs = [dict(row) for row in connection.execute('SELECT * FROM zscore_runs WHERE batch_id=? ORDER BY test_time,id', (batch_id,))]
+def _eligible_zscore(batch_id):
+    from zscore_logic import get_zscore_runs
+
     result = {}
-    for row in runs:
-        levels = [dict(level) for level in connection.execute('SELECT * FROM zscore_level_results WHERE run_id=? ORDER BY level_id', (row['id'],))]
+    for row in get_zscore_runs(batch_id):
+        levels = row['level_results']
         if row['phase'] == 'target_building':
             result[row['id']] = {level['level_id'] for level in levels if level['is_building_included']}
         elif (row['phase'] == 'formal_qc' and row['run_status'] == 'accept'
                 and len(levels) == row['level_count']
-                and all(level['is_in_control_for_realtime_stats'] and level['level_status'] == 'accept' for level in levels)):
+                and all(level['is_in_control_for_realtime_stats'] and level['status'] == 'accept' for level in levels)):
             result[row['id']] = {level['level_id'] for level in levels}
         else:
             result[row['id']] = set()
@@ -149,7 +150,7 @@ def _candidate(connection, binding_id, strategy, as_of):
         watched.append(dict(result=row, material_levels=context_levels, values=raw_levels))
         batch_id = int(row['batch_id'])
         if batch_id not in eligible:
-            eligible[batch_id] = _eligible_lj(batch_id) if method == 'lj' else _eligible_zscore(connection, batch_id)
+            eligible[batch_id] = _eligible_lj(batch_id) if method == 'lj' else _eligible_zscore(batch_id)
             source_batches[batch_id] = dict(batch=dict(connection.execute('SELECT * FROM batches WHERE id=?', (batch_id,)).fetchone()),
                 profiles=[dict(profile) for profile in connection.execute('SELECT * FROM qc_target_profiles WHERE qc_method=? AND batch_id=? ORDER BY id', (method, batch_id))])
         when = _clock(row['test_time'])

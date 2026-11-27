@@ -40,7 +40,12 @@ class DailyOverviewDraftTests(unittest.TestCase):
         self.assertTrue(all(i['latest']['conclusion']=='警告' for i in r['items']))
         self.assertEqual([4,4,4],[i['latest']['source_id'] if i['qc_method']=='lj' else i['count'] for i in r['items']])
         self.assertIsNone(r['missing_rate']);self.assertIsNone(r['expected_count'])
-        tomorrow=get_daily_overview('2026-09-29');self.assertEqual(0,tomorrow['count']);self.assertEqual(4,len(tomorrow['pending']['cross_day']))
+        tomorrow=get_daily_overview('2026-09-29');self.assertEqual(0,tomorrow['count'])
+        # Each method's initial extreme is pending. The subsequent single-level
+        # result is at its target, in a different run, and must not trigger R_4s.
+        expected = {(row['source_type'], row['source_id']) for row in self.fixture['sources'] if row['position'] == 0}
+        carried = {(row['source_type'], row['source_id']) for row in tomorrow['pending']['cross_day']}
+        self.assertEqual(expected, carried)
         self.assertEqual(before,database_state())
         print('overview elapsed ms',r['elapsed_ms'])
 

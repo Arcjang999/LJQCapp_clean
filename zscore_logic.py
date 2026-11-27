@@ -23,6 +23,7 @@ from database import (
     get_zscore_level_targets_df,
     get_zscore_run_with_levels as db_get_zscore_run_with_levels,
     get_zscore_runs_with_levels_for_batch as db_get_zscore_runs_with_levels_for_batch,
+    read_snapshot,
     save_zscore_level_outlier_snapshot as db_save_zscore_level_outlier_snapshot,
     set_zscore_level_result_building_state as db_set_zscore_level_result_building_state,
     update_zscore_batch_effective_building_count as db_update_zscore_batch_effective_building_count,
@@ -424,6 +425,7 @@ def _build_zscore_plot_dataframe_impl(
         "test_time",
         "level_id",
         "zscore",
+        "run_status",
         "status",
         "rule_hits",
         "raw_value",
@@ -472,6 +474,7 @@ def _build_zscore_plot_dataframe_impl(
                     "test_time": run.get("test_time"),
                     "level_id": level_id,
                     "zscore": level_result.get("zscore"),
+                    "run_status": run.get("run_status", "pending"),
                     "status": level_result.get("status", run.get("run_status", "accept")),
                     "rule_hits": ",".join(level_result.get("rule_hits_local", [])),
                     "raw_value": raw_value,
@@ -513,6 +516,7 @@ def _build_zscore_plot_dataframe_impl(
                         "test_time": draft_run.get("test_time"),
                         "level_id": level_result.get("level_id"),
                         "zscore": level_result.get("zscore"),
+                        "run_status": draft_run.get("run_status", "pending"),
                         "status": level_result.get("status", draft_run.get("run_status", "accept")),
                         "rule_hits": ",".join(level_result.get("rule_hits_local", [])),
                         "raw_value": raw_value,
@@ -628,6 +632,7 @@ def resolve_zscore_batch_context(batch_id: int) -> dict[str, Any]:
     }
 
 
+@read_snapshot()
 def get_zscore_level_results(
     run_id: int | None = None,
     batch_id: int | None = None,
@@ -667,9 +672,23 @@ def get_zscore_level_results(
                 }
             )
         )
+    from services.retest_history_service import exclusions_for_results
+    batch = int(dataframe["batch_id"].iloc[0])
+    with read_snapshot() as connection:
+        excluded = exclusions_for_results(connection, "zscore", batch)
+        affected = excluded.keys() & {level["run_id"] for level in rows}
+        if affected:
+            reviewed = review_retest_rules(batch, excluded, affected_result_ids=affected)
+            for level in rows:
+                run = reviewed.get(level["run_id"])
+                if run:
+                    effective = _get_level_result(run, level["level_id"])
+                    for key in ("status", "rule_hits_local", "is_in_control_for_realtime_stats", "run_status"):
+                        level[key] = effective[key]
     return rows
 
 
+@read_snapshot()
 def get_zscore_runs(batch_id: int, template_id: str | None = None) -> list[dict[str, Any]]:
     with profile_timer("get_zscore_runs", batch_id=batch_id, template_id=template_id):
         batch_context = resolve_zscore_batch_context(batch_id)
@@ -678,7 +697,7 @@ def get_zscore_runs(batch_id: int, template_id: str | None = None) -> list[dict[
         required_level_ids = list(batch_context["required_level_ids"])
         required_n = int(batch_context["required_n"])
         current_phase = determine_zscore_phase(
-            get_zscore_level_targets(batch_id, resolved_template_id, required_n=required_n),
+            get_zscore_level_targets(batch_id, resolved_template_id, required_n=required_n, review_realtime=False),
             required_level_ids,
         )
         raw_runs = [
@@ -738,11 +757,14 @@ def get_zscore_runs(batch_id: int, template_id: str | None = None) -> list[dict[
                     "level_results": sorted(level_results, key=lambda item: item["level_id"]),
                 }
             )
-        from database import get_connection
         from services.lot_lifecycle_service import result_context_map
-        with get_connection() as c:
+        from services.retest_history_service import exclusions_for_results
+        with read_snapshot() as c:
             contexts=result_context_map(c,"zscore",batch_id)
             confirmed_parameters={r["id"]:{l["level_id"]:l for l in json.loads(r["levels_json"])} for r in c.execute("SELECT id,levels_json FROM qc_target_profiles WHERE qc_method='zscore' AND batch_id=?",(batch_id,))}
+            excluded = exclusions_for_results(c, "zscore", batch_id)
+            reviewed = _review_zscore_history(c, batch_id, runs, excluded, excluded.keys())
+            runs = [reviewed.get(run["id"], run) for run in runs]
         for run in runs:
             context=contexts.get(run["id"],{})
             run["target_profile_id"]=context.get("target_profile_id")
@@ -766,12 +788,15 @@ def get_zscore_runs(batch_id: int, template_id: str | None = None) -> list[dict[
         )
 
 
+@read_snapshot()
 def get_zscore_level_targets(
     batch_id: int,
     template_id: str,
     required_n: int | None = None,
     at_time=None,
     use_confirmed: bool = True,
+    *,
+    review_realtime: bool = True,
 ) -> dict[str, dict[str, Any]]:
     templates = build_zscore_rule_templates()
     template = templates[template_id]
@@ -807,6 +832,17 @@ def get_zscore_level_targets(
             is_ready=bool(record.get("is_ready", 0)),
             phase=_normalize_run_phase(record.get("phase")),
         )
+    if review_realtime:
+        from services.retest_history_service import exclusions_for_results
+        with read_snapshot() as connection:
+            excluded = exclusions_for_results(connection, "zscore", batch_id)
+            if excluded:
+                runs = db_get_zscore_runs_with_levels_for_batch(batch_id)
+                reviewed = _review_zscore_history(connection, batch_id, runs, excluded, excluded.keys())
+                current = [reviewed.get(run["id"], run) for run in runs if run["rule_template_id"] == template_id]
+                for level_id, stats in calculate_formal_realtime_stats(current, template["level_ids"]).items():
+                    for key in ("realtime_mean", "realtime_sd", "realtime_cv"):
+                        profiles[level_id][key] = stats[key]
     from services.lot_lifecycle_service import overlay_zscore_profiles,target_profile
     return overlay_zscore_profiles(profiles,target_profile("zscore",batch_id,at_time)) if use_confirmed else profiles
 
@@ -1103,6 +1139,13 @@ def _create_zscore_run_impl(
         history_runs=[run for run in history_runs if run.get("target_profile_id")==version["id"] or (version["version_no"]==1 and version["source"]=="building" and run.get("target_profile_id") is None and run["phase"]==PHASE_FORMAL_QC)]
     current_phase = determine_zscore_phase(target_profiles, template["level_ids"])
     updated_profiles = deepcopy(target_profiles)
+    rule_history = history_runs
+    if current_phase == PHASE_FORMAL_QC:
+        from database import get_connection
+        from services.retest_history_service import exclusions_at_time
+        with get_connection() as connection:
+            excluded = exclusions_at_time(connection, "zscore", batch_id, test_time)
+        rule_history = [run for run in history_runs if run["id"] not in excluded]
 
     if current_phase == PHASE_TARGET_BUILDING:
         for level_result in normalized_level_results:
@@ -1115,7 +1158,7 @@ def _create_zscore_run_impl(
 
     current_run = evaluate_zscore_run_with_phase(
         normalized_level_results,
-        history_runs,
+        rule_history,
         template_id,
         required_n=target_n,
         target_profiles=updated_profiles,
@@ -1294,8 +1337,10 @@ def _rebuild_zscore_batch_state_impl(batch_id: int) -> dict[str, Any]:
 
     from database import get_connection
     from services.lot_lifecycle_service import result_context_map,target_profile,overlay_zscore_profiles,append_evaluation
+    from services.retest_history_service import exclusions_for_results
     with get_connection() as c:
         contexts=result_context_map(c,"zscore",batch_id)
+        excluded_origins = exclusions_for_results(c, "zscore", batch_id)
     for raw_run in raw_runs:
         profile_id=contexts.get(raw_run["id"],{}).get("target_profile_id")
         version=target_profile("zscore",batch_id,profile_id=profile_id) if profile_id else None
@@ -1339,9 +1384,14 @@ def _rebuild_zscore_batch_state_impl(batch_id: int) -> dict[str, Any]:
                     level_required_n,
                 )
 
+        rule_history = [run for run in rebuilt_runs
+                        if run["id"] not in excluded_origins.get(raw_run["id"], ())
+                        and (run.get("target_profile_id") == profile_id or
+                             (version and version["version_no"] == 1 and version["source"] == "building"
+                              and run.get("target_profile_id") is None and run["phase"] == PHASE_FORMAL_QC))]
         current_run = evaluate_zscore_run_with_phase(
             normalized_level_results,
-            [r for r in rebuilt_runs if r.get("target_profile_id")==profile_id or (version and version["version_no"]==1 and version["source"]=="building" and r.get("target_profile_id") is None and r["phase"]==PHASE_FORMAL_QC)],
+            rule_history,
             template_id,
             required_n=target_n,
             target_profiles=updated_profiles,
@@ -1744,7 +1794,12 @@ def evaluate_zscore_run(
     current_run = _build_run_shell(level_results, template, history_runs, target_profiles, current_phase)
     if current_run["run_status"] == "pending":
         return current_run
+    _apply_zscore_rules(current_run, history_runs, template)
+    return current_run
 
+
+def _apply_zscore_rules(current_run, history_runs, template):
+    """Use the same rules for initial evaluation and review with the recorded Z values."""
     rule_hits: list[dict[str, Any]] = []
     for rule_id in template["rule_ids"]:
         rule_hits.extend(RULE_FUNCTIONS[rule_id](current_run["level_results"], history_runs))
@@ -1756,14 +1811,132 @@ def evaluate_zscore_run(
         current_run["run_status"],
         current_run["rule_hits_run"],
         current_run["error_type_hint"],
-        phase=current_phase,
+        phase=current_run["phase"],
     )
 
     for level_result in current_run["level_results"]:
         local_hits = [hit for hit in current_run["rule_hits_run"] if level_result["level_id"] in hit["levels"]]
         level_result["rule_hits_local"] = [hit["rule_id"] for hit in local_hits]
         level_result["status"] = _derive_run_status(local_hits)
-    return current_run
+
+
+def _review_zscore_history(connection, batch_id, runs, excluded_origins_by_result, affected_result_ids):
+    """Evaluate only requested formal runs using their own recorded Z values and protocol."""
+    if not affected_result_ids:
+        return {}
+    profile_ids = {row["zscore_run_id"]: row["target_profile_id"] for row in connection.execute(
+        """SELECT x.zscore_run_id, x.target_profile_id FROM qc_result_contexts x
+           JOIN zscore_runs r ON r.id=x.zscore_run_id WHERE r.batch_id=?""", (batch_id,))}
+    initial_building_profile = connection.execute(
+        """SELECT id FROM qc_target_profiles WHERE batch_id=? AND qc_method='zscore'
+           AND source='building' AND version_no=1""", (batch_id,)).fetchone()
+    templates = build_zscore_rule_templates()
+    history_by_profile = {}
+    reviewed = {}
+    for run in sorted(runs, key=lambda entry: (pd.Timestamp(entry["test_time"]), entry["id"])):
+        if run["phase"] != PHASE_FORMAL_QC:
+            continue
+        run_id = run["id"]
+        template_id = run["rule_template_id"]
+        profile_id = profile_ids.get(run_id)
+        history = history_by_profile.setdefault((template_id, profile_id), [])
+        template = templates.get(template_id)
+        levels = run["level_results"]
+        # A legacy or incomplete protocol can still be read with its recorded verdict.
+        # Without the Z values used at detection, the evidence cannot support a new one.
+        if (run_id in affected_result_ids and template
+                and [level["level_id"] for level in levels] == template["level_ids"]
+                and all(level.get("zscore") is not None and math.isfinite(level["zscore"]) for level in levels)):
+            excluded = set(excluded_origins_by_result.get(run_id, ()))
+            # 12_x is the longest protocol. Each level can have gaps in legacy data.
+            # Collect enough usable predecessors per level without scanning a whole batch per point.
+            counts = dict.fromkeys(template["level_ids"], 0)
+            previous = []
+            for entry in reversed(history):
+                if entry["id"] in excluded:
+                    continue
+                previous.append(entry)
+                for level in entry["level_results"]:
+                    if level["level_id"] in counts and level.get("zscore") is not None:
+                        counts[level["level_id"]] += 1
+                if min(counts.values()) >= 11:
+                    break
+            effective = deepcopy(run)
+            _apply_zscore_rules(effective, previous[::-1], template)
+            for level in effective["level_results"]:
+                level["level_status"] = level["status"]
+                level["run_status"] = effective["run_status"]
+                level["is_in_control_for_realtime_stats"] = effective["run_status"] == level["status"] == "accept"
+            reviewed[run_id] = effective
+        history.append(run)
+        if profile_id is None and initial_building_profile:
+            history_by_profile.setdefault((template_id, initial_building_profile["id"]), []).append(run)
+    return reviewed
+
+
+def _zscore_rule_signature(run):
+    return (run["run_status"], [(hit["rule_id"], hit.get("levels", [])) if isinstance(hit, dict) else (hit, [])
+                                for hit in run["rule_hits_run"]],
+            [(level["status"], level["rule_hits_local"], level["is_in_control_for_realtime_stats"])
+             for level in run["level_results"]])
+
+
+def review_retest_rules(batch_id, excluded_origins_by_result, *, persist=False, affected_result_ids):
+    """Preview or atomically publish current reviews while retaining previous evaluations."""
+    from database import atomic_write, read_snapshot
+    from services.ct_alert_service import ct_alert_from_source, annotate_zscore_runs
+    from services.lot_lifecycle_service import append_evaluation
+
+    with (atomic_write() if persist else read_snapshot()) as connection:
+        runs = db_get_zscore_runs_with_levels_for_batch(batch_id)
+        reviewed = _review_zscore_history(connection, batch_id, runs, excluded_origins_by_result, affected_result_ids)
+        if not reviewed:
+            return {}
+        # Retain per-level parameters, Ct policy and all other original snapshot fields.
+        evidence = {row["zscore_run_id"]: row for row in connection.execute(
+            """SELECT x.zscore_run_id, x.config_snapshot_json, e.evaluation_json
+               FROM qc_result_contexts x JOIN zscore_runs r ON r.id=x.zscore_run_id
+               LEFT JOIN qc_result_evaluations e ON e.id=(
+                   SELECT MAX(id) FROM qc_result_evaluations WHERE context_id=x.id)
+               WHERE r.batch_id=?""", (batch_id,)) if row["zscore_run_id"] in reviewed}
+        changed = False
+        run_fields = ("run_status", "rule_hits_run", "error_type_hint", "analysis_prompt")
+        level_fields = ("status", "level_status", "run_status", "rule_hits_local", "is_in_control_for_realtime_stats")
+        output = {}
+        for run in runs:
+            run_id = run["id"]
+            effective = reviewed.get(run_id)
+            row = evidence.get(run_id)
+            if effective is None or row is None:
+                continue
+            payload = json.loads(row["evaluation_json"]) if row["evaluation_json"] else deepcopy(run)
+            saved = payload.get("run", payload)
+            previous_levels = {level["level_id"]: level for level in saved.get("level_results", [])}
+            changes = {key: effective[key] for key in run_fields}
+            saved.update(changes)
+            saved["level_results"] = [
+                {**level, **previous_levels.get(level["level_id"], {}), **{key: level[key] for key in level_fields}}
+                for level in effective["level_results"]]
+            policy = ct_alert_from_source(row["config_snapshot_json"])
+            if policy:
+                saved.update(annotate_zscore_runs([saved], policy)[0])
+            output[run_id] = saved
+            if not persist or _zscore_rule_signature(effective) == _zscore_rule_signature(run):
+                continue
+            if not row["evaluation_json"]:
+                append_evaluation("zscore", run_id, run, "recorded")
+            db_update_zscore_run(run_id, **changes)
+            db_update_zscore_level_results(run_id, [
+                {key: level[key] for key in ("level_id", "status", "rule_hits_local", "is_in_control_for_realtime_stats")}
+                for level in effective["level_results"]])
+            append_evaluation("zscore", run_id, payload, "retest_review")
+            changed = True
+        if changed:
+            for level_id, stats in calculate_formal_realtime_stats(
+                    [reviewed.get(run["id"], run) for run in runs]).items():
+                upsert_zscore_level_target(batch_id, level_id, realtime_mean=stats["realtime_mean"],
+                                          realtime_sd=stats["realtime_sd"])
+        return output
 
 
 def classify_zscore_error_type(rule_hits: list[dict[str, Any]]) -> str:

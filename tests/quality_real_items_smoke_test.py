@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from database import get_connection
-from services.master_data_service import list_test_items, list_units, create_unit, create_method
+from services.master_data_service import list_test_items, list_units, create_method
 from services.project_config_service import (
     create_project_template, save_template_items, list_template_items, activate_project_template,
     create_lot_config_from_template, list_lot_config_items, save_lot_item_levels, activate_lot_config,
@@ -23,6 +23,7 @@ CASES = [
     ('1101804A', '免疫球蛋白G测定', 'wst403-2024-042', 'g/L', 'immunoassay', '血清'),
     ('1200604A', '促甲状腺激素测定', 'wst403-2024-055', 'mU/L', 'immunoassay', '血清'),
     ('1600104A', '甲胎蛋白测定', 'wst403-2024-072', 'ng/mL', 'immunoassay', '血清'),
+    ('1700404A', '肌酐测定', 'wst403-2024-009', 'μmol/L', 'clinical_chemistry', '血清'),
     ('1400605A', '钾离子测定', 'wst403-2024-001', 'mmol/L', 'clinical_chemistry', '血清'),
     ('1500104A', '丙氨酸氨基转移酶测定', 'wst403-2024-021', 'U/L', 'clinical_chemistry', '血清'),
     ('0500103A', '凝血酶原时间检测', 'wst406-2024-pt', 's', 'coagulation', '血浆'),
@@ -46,9 +47,6 @@ def test_select_real_items_adopt_and_confirm_project_and_batch():
             before = [tuple(row) for row in connection.execute(
                 'SELECT * FROM md_test_items WHERE standard_code IN (' + ','.join('?' for _ in codes) + ') ORDER BY id', codes)]
         units = {row['symbol']: int(row['id']) for row in list_units().to_dict('records')}
-        for case in CASES:
-            if case[3] not in units:
-                units[case[3]] = create_unit(symbol=case[3])
         methods = {
             'immunoassay': create_method(method_name='核查用化学发光免疫法'),
             'clinical_chemistry': create_method(method_name='核查用生化定量法'),
@@ -121,6 +119,66 @@ def test_real_urine_igg_cannot_adopt_the_blood_item_by_name():
         assert decode(item_context('project', item_id)['quality_goal_json']) == {}
         rejected(lambda: activate_project_template(project), '质量目标待确认')
 
+
+def test_upgrade_preserves_legacy_unit_ids_disabled_units_and_case_sensitive_symbols():
+    from database import init_db
+    from services.master_data_service import create_unit, set_master_entity_disabled
+    from services.quality_target_service import list_catalog, get_requirement, validate_spec_for_item
+    from services.unit_symbols import normalize_unit
+    with TemporaryDatabaseContext():
+        required = {r['measurement_unit'] for r in list_catalog() if r.get('measurement_unit')}
+        units = list_units()
+        assert required <= set(units.symbol)
+        with get_connection() as c:
+            legacy_id = c.execute("SELECT id FROM md_units WHERE symbol='μmol/L'").fetchone()[0]
+            c.execute("UPDATE md_units SET symbol='umol/L', origin_type='hospital', notes='本地原登记' WHERE id=?", (legacy_id,))
+            c.execute("UPDATE md_units SET is_disabled=1 WHERE symbol='pmol/L'")
+            c.execute("DELETE FROM md_units WHERE symbol='ng/mL'")
+            c.execute("DROP INDEX idx_md_unit_symbol_exact_active")
+            c.execute("CREATE UNIQUE INDEX idx_md_unit_symbol_active ON md_units(LOWER(TRIM(symbol))) WHERE is_disabled=0")
+            before = tuple(c.execute('SELECT * FROM md_units WHERE id=?', (legacy_id,)).fetchone())
+        init_db()
+        init_db()
+        units = list_units(include_disabled=True)
+        equivalents = units[units.symbol.map(normalize_unit) == 'umol/L']
+        assert list(equivalents.id) == [legacy_id] and len(units[units.symbol == 'ng/mL']) == 1
+        assert units[units.symbol == 'pmol/L'].is_disabled.tolist() == [1]
+        with get_connection() as c:
+            assert tuple(c.execute('SELECT * FROM md_units WHERE id=?', (legacy_id,)).fetchone()) == before
+        rejected(lambda: create_unit(symbol='µmol/L'), '同符号')
+        with get_connection() as c:
+            disabled_alias = c.execute("""INSERT INTO md_units(uid, origin_type, symbol, is_disabled)
+                VALUES ('old-disabled-unit', 'hospital', 'µmol/L', 1)""").lastrowid
+        rejected(lambda: set_master_entity_disabled('unit', disabled_alias, is_disabled=False), '同符号')
+        spec = get_requirement('wst403-2024-009')
+        for symbol in ('μmol/L', 'µmol/L', 'umol/L'):
+            validate_spec_for_item(spec, dict(input_value_type='raw', unit_symbol=symbol))
+        rejected(lambda: validate_spec_for_item(spec, dict(input_value_type='raw', unit_symbol='mmol/L')), '单位不匹配')
+        assert create_unit(symbol='MU/L') != int(units[units.symbol == 'mU/L'].iloc[0].id)
+
+
+def test_local_default_for_new_or_official_item_and_distinct_method_units():
+    from services.master_data_edit_service import get_master_record_context, save_master_record
+    from services.quality_applicability_service import item_unit_choices
+    with TemporaryDatabaseContext():
+        unit_id = save_master_record('unit', dict(symbol='Lab-X/L'))
+        future_id = save_master_record('test_item', dict(chinese_name='新增本地测项', default_unit_id=unit_id))
+        units = list_units().to_dict('records')
+        def choice(item_id):
+            item = list_test_items().loc[lambda t: t.id == item_id].iloc[0].to_dict()
+            return item_unit_choices(item, units)
+        assert choice(future_id) == (unit_id, ())
+        dictionary = list_test_items()
+        creat = int(dictionary[dictionary.standard_code == '1700404A'].iloc[0].id)
+        micro = next(u['id'] for u in units if u['symbol'] == 'μmol/L')
+        assert choice(creat) == (micro, ('μmol/L',))
+        choices = [entry for entry in dictionary.to_dict('records') if '糖化血红蛋白' in entry['chinese_name']]
+        assert any(len(item_unit_choices(entry, units)[1]) > 1 and item_unit_choices(entry, units)[0] is None
+                   for entry in choices)
+        ctx = get_master_record_context('test_item', creat)
+        save_master_record('test_item', dict(default_unit_id=unit_id), entity_id=creat,
+                           expected_fingerprint=ctx['fingerprint'])
+        assert choice(creat) == (unit_id, ('μmol/L',))
 
 if __name__ == '__main__':
     for name, fn in list(globals().items()):

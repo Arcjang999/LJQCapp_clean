@@ -15,14 +15,11 @@ import pandas as pd
 
 from database import atomic_write, get_connection
 from services.cv_service import calculate_cv_percent
+from services.unit_symbols import normalize_unit
 
 
 def normalize_name(value):
     return re.sub(r'[\s_\-（）()]', '', str(value)).casefold()
-
-
-def normalize_unit(value):
-    return str(value or '').strip().replace('μ','u').replace('µ','u').replace('％','%').replace('×','').replace(' ','').replace('⁹','^9').replace('¹²','^12')
 
 
 def decode(value):

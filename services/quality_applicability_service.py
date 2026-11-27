@@ -108,6 +108,28 @@ def numeric_candidates(item):
             numeric_identity_matches(item, r, aliases.get(r['id'], []))]
 
 
+def item_unit_choices(item, units, input_value_type='raw'):
+    """Master-data default wins. Only suggest a catalog unit for an exact analyte."""
+    from services.unit_symbols import match_unit_record, normalize_unit
+    default_id = item.get('default_unit_id')
+    active_ids = {row['id'] for row in units if not row.get('is_disabled')}
+    selected = int(default_id) if default_id in active_ids else None
+    symbols = {}
+    if input_value_type == 'raw':
+        for entry in numeric_candidates(item):
+            symbol = entry.get('measurement_unit')
+            if symbol:
+                symbols.setdefault(normalize_unit(symbol), symbol)
+    if selected is None and len(symbols) == 1:
+        try:
+            matched = match_unit_record(units, next(iter(symbols.values())))
+        except ValueError:
+            matched = None  # Disabled or ambiguous legacy entries require a choice.
+        if matched is not None:
+            selected = int(matched['id'])
+    return selected, tuple(symbols.values())
+
+
 def assess(item, context=None, *, on_date=None):
     """Return applicable / not_applicable / pending with reproducible reasons."""
     from services.quality_target_service import normalize_unit

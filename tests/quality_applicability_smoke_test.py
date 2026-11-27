@@ -111,6 +111,11 @@ def test_realtime_pcr_ct_log_and_concentration_reference_process_requirements():
             activate_project_template(f['template_id'])
 
 
+def _september_standard_status(source, on_date=None):
+    return source_status(source, on_date or date(2026, 9, 22))
+
+
+@patch('services.quality_applicability_service.source_status', _september_standard_status)
 def test_sequencing_and_isothermal_do_not_inherit_pcr_or_concentration_cv():
     for technique,method in [('sequencing','基因测序'),('isothermal','核酸恒温扩增')]:
         with IsolatedDatabase():
@@ -123,6 +128,7 @@ def test_sequencing_and_isothermal_do_not_inherit_pcr_or_concentration_cv():
             rejected(lambda:record(iid,wrong,search_record=search()),'方法学不一致')
 
 
+@patch('services.quality_applicability_service.source_status', _september_standard_status)
 def test_hcv_specialized_reference_matches_only_reviewed_identity_and_method():
     identifier = 'cdc-hcv-2023-rna-quantitative-iqc'
     with IsolatedDatabase():
@@ -224,7 +230,7 @@ def test_signal_and_qualitative_requirements_have_no_automatic_concentration_cv(
     with IsolatedDatabase():
         f,iid=draft('抗-HCV',unit='定性',method='酶联免疫测定')
         record(iid,context(result_kind='qualitative',result_scale='qualitative'),search_record=search())
-        rejected(lambda:activate_project_template(f['template_id']),'尚不支持阳性')
+        rejected(lambda:activate_project_template(f['template_id']),'要求录入数值结果')
 
 
 def test_unknown_catalog_requires_official_review_and_preserves_pending_data():
@@ -294,7 +300,8 @@ def test_registered_source_requires_full_provenance_and_cannot_replace_known_rul
     rejected(lambda:validate_registered_sources([{**source,'withdrawn_on':'2023-12-31'}],context()),'晚于实施日期')
     rejected(lambda:validate_registered_sources([{**source,'withdrawn_on':'2024-12-31'}],context()),'已废止')
     rejected(lambda:validate_registered_sources([{**source,'standard':'WS/T 645.1—2026'}],context()),'参考区间')
-    rejected(lambda:validate_registered_sources([{**source,'standard':'WS/T 641—2026'}],context()),'尚未生效')
+    with patch('services.quality_applicability_service.source_status', _september_standard_status):
+        rejected(lambda:validate_registered_sources([{**source,'standard':'WS/T 641—2026'}],context()),'尚未生效')
     with IsolatedDatabase():
         f,iid=draft('未收录项目',method='其他方法')
         ctx=context(technique='other')

@@ -102,6 +102,7 @@ def _rows(items, prefix):
     st.caption(f'共 {len(items)} 项。“处理”可登记原因、措施和复测；多水平按整次检测列出。')
     st.dataframe(pd.DataFrame([{'检测时间': r.get('test_time'), '项目': r.get('project_name'),
         '仪器': r.get('instrument_name'), '质控方法': _method_label(r), '原检测结论': display(r.get('original_classification', r.get('classification'))),
+        '当前结论': display(r.get('current_classification', r.get('original_classification'))),
         '处理状态': STATUS_LABELS.get(r.get('status'), '待处理'), '最近处理时间': r.get('last_handled_at') or '未处理'}
         for r in items]), hide_index=True, width='stretch', key=table_key,
         selection_mode='single-row',

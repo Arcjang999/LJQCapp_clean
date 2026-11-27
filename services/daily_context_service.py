@@ -5,7 +5,7 @@ from hashlib import sha256
 import json
 
 import database
-from services.lot_lifecycle_service import effective_qc_state, timestamp, usage_revision, result_selection_revision
+from services.lot_lifecycle_service import effective_qc_state, timestamp, detection_system_id, reagent_selection_context
 
 
 def _json(value):
@@ -76,29 +76,6 @@ def _levels(c, item_id):
         LEFT JOIN md_manufacturers f ON f.id=p.manufacturer_id
         LEFT JOIN qc_level_combination_members m ON m.lot_config_item_id=a.lot_config_item_id AND m.qc_level_id=a.qc_level_id
         WHERE a.lot_config_item_id=? AND a.is_disabled=0 ORDER BY a.level_order,a.id''', (item_id,))
-
-
-def _reagents(c, source, when):
-    identity = source.get('identity') or []
-    system_id = None
-    if source.get('project_template_item_id') and len(identity) >= 8:
-        # This is the exact identity used by source_context, without its INSERT.
-        key = json.dumps([source['project_template_item_id'], *[identity[i] for i in (0, 3, 4, 5, 6, 7)]])
-        found = c.execute('SELECT id FROM qc_detection_systems WHERE identity_json=?', (key,)).fetchone()
-        system_id = found[0] if found else None
-    if system_id is None:
-        return dict(system_id=None, usage_revision=0, reagent_options=[], suggested_reagent_lot_id=None)
-    options = _rows(c, '''SELECT l.*,v.id AS verification_id FROM md_reagent_lots l
-        JOIN md_reagents r ON r.id=l.reagent_id JOIN qc_lot_verifications v ON v.reagent_lot_id=l.id
-        WHERE r.is_disabled=0 AND l.is_disabled=0 AND l.expiry_date>=? AND v.system_id=?
-        AND v.conclusion='pass' AND v.confirmed_at<=? AND v.id=(SELECT v2.id FROM qc_lot_verifications v2
-        WHERE v2.system_id=v.system_id AND v2.reagent_lot_id=l.id AND v2.confirmed_at<=?
-        ORDER BY v2.confirmed_at DESC,v2.id DESC LIMIT 1) ORDER BY l.id''', (when[:10], system_id, when, when))
-    current = c.execute('''SELECT reagent_lot_id FROM qc_reagent_lot_usage WHERE system_id=? AND effective_at<=?
-        ORDER BY effective_at DESC,id DESC LIMIT 1''', (system_id, when)).fetchone()
-    return dict(system_id=system_id, usage_revision=usage_revision(c, system_id),
-                selection_revision=result_selection_revision(c, {**source, 'system_id': system_id}), reagent_options=options,
-                suggested_reagent_lot_id=current[0] if current else None)
 
 
 def _quality_issues(c, item, source):
@@ -234,11 +211,12 @@ def _item(c, item, config, when):
     if source:
         for message in _quality_issues(c, item, source):
             problem(message, 'quality')
-    reagent = _reagents(c, source, when)
-    if not reagent['system_id']:
-        problem('此检验项目尚未确认使用，请在“项目与批次”中核对并确认设置。', 'binding')
-    if not reagent['reagent_options']:
-        problem('尚无适用于本次检测的试剂批号，请先登记并核对试剂使用资料。', 'reagent_lot_id')
+    reagent_source = dict(source)
+    reagent_source.setdefault('project_template_item_id', binding.get('project_template_item_id'))
+    reagent_source['system_id'] = detection_system_id(c, reagent_source)
+    reagent = reagent_selection_context(c, reagent_source, when)
+    if reagent['reagent_unavailable']:
+        problem(reagent['reagent_unavailable'], 'reagent_lot_id')
     result_table = {'lj': 'results', 'zscore': 'zscore_runs', 'instant': 'instant_results'}[method]
     history = _rows(c, f'SELECT * FROM {result_table} WHERE batch_id=? ORDER BY id', (binding.get('runtime_batch_id'),))
     profiles = _rows(c, 'SELECT * FROM qc_target_profiles WHERE qc_method=? AND batch_id=? ORDER BY id', (method, binding.get('runtime_batch_id')))

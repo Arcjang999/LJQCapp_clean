@@ -221,6 +221,67 @@ class DailyEntryTest(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 connection.execute("UPDATE qc_project_templates SET template_name='不应写入'")
 
+    def test_unmanaged_project_saves_unknown_in_both_entries_without_a_preexisting_system(self):
+        from services.lot_lifecycle_service import result_lot_options
+        from services.daily_draft_service import new_draft
+        from services.daily_result_io_service import export_daily_workbook, preview_daily_workbook
+        item = next(row for row in self.context()['items'] if row['qc_method'] == 'lj')
+        system = item['system_id']
+        with db.get_connection() as c:
+            for table in ('qc_reagent_lot_usage', 'qc_lot_change_events', 'qc_lot_verifications'):
+                c.execute(f'DELETE FROM {table} WHERE system_id=?', (system,))
+            c.execute('DELETE FROM qc_detection_systems WHERE id=?', (system,))
+        before = self.dump()
+        ctx = self.context()
+        actual = next(row for row in ctx['items'] if row['row_key'] == item['row_key'])
+        choices = result_lot_options('lj', item['runtime_batch_id'], ctx['test_time'])
+        self.assertTrue(actual['writable'], actual['issues'])
+        self.assertFalse(actual['reagent_required'])
+        self.assertFalse(choices['required'])
+        self.assertEqual([], choices['options'])
+        self.assertEqual(before, self.dump(), '查看候选不应创建检测系统')
+        draft = new_draft(ctx, operator='测试')
+        draft['selected'] = [item['row_key']]
+        draft['values'] = {key:'100' for key in draft['values']}
+        preview = preview_daily_workbook(export_daily_workbook(draft), draft)
+        self.assertTrue(preview['valid'], preview['errors'])
+        request = self.request()
+        request['items'] = [row for row in request['items'] if row['row_key'] == item['row_key']]
+        request['items'][0]['reagent_lot_id'] = None
+        receipt = entry.submit_daily(self.validated(request))
+        group_id = receipt['items'][0]['result_id']
+        single_id = db.add_result(item['runtime_batch_id'], '2026-09-28 09:00:00', 100, operator='测试')
+        with db.read_snapshot() as c:
+            records = c.execute('SELECT reagent_lot_id,reagent_lot_no FROM qc_result_contexts WHERE lj_result_id IN (?,?)',
+                                (group_id, single_id)).fetchall()
+        self.assertEqual([(None, ''), (None, '')], [tuple(row) for row in records])
+
+    def test_superseded_verification_blocks_group_once_and_single_even_without_a_default(self):
+        from services.lot_lifecycle_service import record_lot_verification, result_lot_options
+        item = next(row for row in self.context()['items'] if row['qc_method'] == 'lj')
+        with db.get_connection() as c:
+            c.execute('DELETE FROM qc_reagent_lot_usage WHERE system_id=?', (item['system_id'],))
+        # A verified lot without a default arrangement still requires an actual selection.
+        options = result_lot_options('lj', item['runtime_batch_id'], '2026-09-28')
+        self.assertTrue(options['required'])
+        self.assertIsNone(options['suggested_lot_id'])
+        self.assertEqual([self.fixture['reagent']], [lot['id'] for lot in options['options']])
+        with self.assertRaisesRegex(ValueError, '明确选择'):
+            db.add_result(item['runtime_batch_id'], '2026-09-28', 100, operator='测试')
+        record_lot_verification(template_item_id=item['template_item_id'], system_id=item['system_id'],
+            reagent_lot_id=self.fixture['reagent'], conclusion='fail', evidence='复核失败', confirmed_by='测试',
+            confirmed_at='2026-09-28 07:30:00')
+        before = self.dump()
+        self.assertTrue(result_lot_options('lj', item['runtime_batch_id'], '2026-09-28 07:29:59')['options'])
+        request = self.request()
+        next(row for row in request['items'] if row['row_key'] == item['row_key'])['reagent_lot_id'] = None
+        errors = entry.validate_submission(request)['errors']
+        self.assertEqual([(item['row_key'], 'reagent_lot_id')], [(r['row_key'], r['field']) for r in errors])
+        self.assertIn('最近一次验证未通过', errors[0]['message'])
+        with self.assertRaisesRegex(ValueError, '最近一次验证未通过'):
+            db.add_result(item['runtime_batch_id'], request['test_time'], 100, operator='测试')
+        self.assertEqual(before, self.dump())
+
     def test_scales_identity_notes_and_frozen_receipt_levels(self):
         request = self.request()
         context = self.context()

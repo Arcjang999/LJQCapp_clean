@@ -69,15 +69,18 @@ def render_record_selector(source_type, records, *, key):
             warning=row.get('run_status', row.get('status')) in ('warning', '警告'), key=key)
 
 
-def render_snapshot(snapshot):
-    st.markdown('**原检测记录**')
+def render_snapshot(snapshot, *, retest=False):
+    st.markdown('**复测记录详情**' if retest else '**原检测记录**')
+    if snapshot.get('review_unavailable'):
+        st.warning('缺少当时的标准化结果或规则配置，无法重新判读。下表为已保存的结论。')
     fields = [('project_name', '项目'), ('test_item_name', '检验项目'), ('instrument_name', '仪器'),
               ('test_time', '检测时间'), ('method_name', '方法学'), ('unit_symbol', '单位')]
     rows = [{'项目': label, '记录内容': display(snapshot.get(k))} for k, label in fields]
     rows += [{'项目': '输入值类型', '记录内容': get_input_value_type_label(snapshot['input_value_type'])
               if snapshot.get('input_value_type') else '未记录'},
-             {'项目': '原检测结论', '记录内容': display(snapshot.get('classification'))},
-             {'项目': '触发规则', '记录内容': display(snapshot.get('rule_names'))}]
+             {'项目': '复测结论' if retest else '原检测结论', '记录内容': display(snapshot.get('classification'))},
+             {'项目': '触发规则', '记录内容': '未触发' if snapshot.get('evaluation_complete') and not snapshot.get('rule_names')
+              else display(snapshot.get('rule_names'))}]
     context = snapshot.get('context') or {}
     profile = snapshot.get('target_profile') or {}
     rows += [{'项目': '实际试剂批号', '记录内容': display(context.get('reagent_lot_no'))},
@@ -89,7 +92,7 @@ def render_snapshot(snapshot):
             '检测值': display(level.get('log_value') if snapshot.get('input_value_type') == 'log' else level.get('value')),
             '质控品批号': display(level.get('lot_no')),
             '设定均值': display(level.get('target_mean')), 'SD': display(level.get('target_sd')),
-            '水平判读': display(level.get('classification')), '触发规则': display(level.get('rule_names'))})
+            '水平判读': display(level.get('classification')), '触发规则': '未触发' if snapshot.get('evaluation_complete') and not level.get('rule_names') else display(level.get('rule_names'))})
     if levels:
         st.dataframe(pd.DataFrame(levels), hide_index=True, width='stretch')
     if snapshot.get('manual_note'):
@@ -206,9 +209,19 @@ def _render_retests(event, ctx, *, disabled):
     st.markdown('**复测记录**')
     saved = ctx['content'].get('retest_refs', [])
     if disabled:
+        try:
+            current = service.preview_retests(event['event_id'], [r['source_id'] for r in saved]) if saved else {}
+        except ValueError:
+            current = {}
         for index, ref in enumerate(event.get('retest_refs') or saved):
             with st.expander(f"复测 {index + 1}：{(ref.get('snapshot') or {}).get('test_time', '')}"):
-                render_snapshot(ref.get('snapshot') or ref.get('origin_snapshot') or {})
+                frozen = ref.get('snapshot') or ref.get('origin_snapshot') or {}
+                active = current.get(ref['source_id'], frozen)
+                render_snapshot(active, retest=True)
+                if active.get('classification') != frozen.get('classification') or active.get('rule_names') != frozen.get('rule_names'):
+                    st.caption(f"本版处理记录保存时的复测结论：{display(frozen.get('classification'))}，规则：{display(frozen.get('rule_names'))}。")
+                    if event['status'] == 'completed':
+                        st.caption('如需保存当前结论，可在本页下方新增处理修订。')
                 st.write('批号或参数差异说明：' + display(ref.get('difference_reason')))
         if not saved: st.caption('尚未选择复测记录。')
         return
@@ -224,14 +237,20 @@ def _render_retests(event, ctx, *, disabled):
     key = _widget_key(ctx, 'retest_selection')
     if not isinstance(st.session_state[key], list): st.session_state[key] = current
     selection = st.multiselect('选择后续复测', list(by_key), key=key,
-        format_func=lambda v: f"{by_key[v].get('test_time', (by_key[v].get('snapshot') or {}).get('test_time', '已关联检测'))}｜{display(by_key[v].get('classification'))}｜检测 {v[1]}")
+        format_func=lambda v: f"{by_key[v].get('test_time', (by_key[v].get('snapshot') or {}).get('test_time', '已关联检测'))}｜选择前结论：{display(by_key[v].get('classification'))}｜检测 {v[1]}")
+    try:
+        available = [pair[1] for pair in selection if not by_key[pair].get('unavailable')]
+        preview = service.preview_retests(event['event_id'], available) if available else {}
+    except ValueError as exc:
+        show_error(exc)
+        preview = {}
     refs = []
     for pair in selection:
         candidate = by_key[pair]
         prior = next((r for r in saved if (r['source_type'], int(r['source_id'])) == pair), {})
         with st.expander(f"复测资料：{candidate.get('test_time', pair[1])}", expanded=True):
             if candidate.get('unavailable'): st.warning('这条已选复测记录暂时无法读取。请重新选择复测记录，再保存处理内容。')
-            render_snapshot(candidate.get('snapshot') or {})
+            render_snapshot(preview.get(pair[1], candidate.get('snapshot') or {}), retest=True)
             differences = candidate.get('differences') or []
             if differences:
                 st.dataframe(pd.DataFrame([{'差异项目': d.get('label', '材料或参数'),
@@ -374,7 +393,11 @@ def render_event_detail(selection):
     classification = display(event['original_classification'])
     st.subheader(f'{classification}处理')
     st.caption(f"处理状态：{STATUS_LABELS[event['status']]}｜已保存第 {event['current_revision_no']} 版")
-    if event.get('evaluation_changed'): st.info('这次检测的判读结果已更新。下方显示登记处理时保存的检测记录，请与最新检测结论核对。')
+    if event.get('current_classification') and (event['current_classification'] != event['original_classification']
+            or event.get('current_rule_names') != event['origin_snapshot'].get('rule_names')):
+        st.info(f"当前检测结论：{display(event['current_classification'])}，规则：{display(event.get('current_rule_names'))}。下表保留登记处理时的结论。")
+    elif event.get('evaluation_changed'):
+        st.info('这次检测的判读已更新。下表保留登记处理时的记录。')
     stale = ctx['revision_no'] != event['current_revision_no']
     if stale:
         st.warning('处理资料已更新。本次未保存输入仍保留，请核对后重新打开。')

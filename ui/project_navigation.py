@@ -79,9 +79,11 @@ def open_configured_batch(binding):
 def open_project_setup(template_id=None, *, config_id=None, lot_config_item_id=None,
                        settings_target='project', system_id=None, reagent_lot_id=None):
     from ui.common import open_global_page
-    from database import read_snapshot
+    from database import atomic_write, read_snapshot
+    from services.lot_lifecycle_service import source_context
     item=None;binding=None
-    with read_snapshot() as connection:
+    prepare_system = settings_target == 'reagent' and system_id is None and lot_config_item_id is not None
+    with (atomic_write() if prepare_system else read_snapshot()) as connection:
         if template_id is not None:
             found=connection.execute('SELECT id FROM qc_project_templates WHERE id=?',(int(template_id),)).fetchone()
             if found is None:
@@ -97,8 +99,12 @@ def open_project_setup(template_id=None, *, config_id=None, lot_config_item_id=N
                     or found['template_id']!=int(template_id) or found['lot_config_id']!=int(config_id)):
                 raise ValueError('请返回项目工作台，重新选择该检验项目的批次。')
             item=dict(found)
-            found=connection.execute('SELECT id FROM qc_workbench_bindings WHERE lot_config_item_id=?',(int(lot_config_item_id),)).fetchone()
+            found=connection.execute('SELECT id,qc_method,runtime_batch_id,binding_status FROM qc_workbench_bindings WHERE lot_config_item_id=?',
+                (int(lot_config_item_id),)).fetchone()
             binding=found['id'] if found else None
+            if prepare_system and found and found['binding_status'] == 'active':
+                source, _, _ = source_context(connection, found['qc_method'], found['runtime_batch_id'])
+                system_id = source.get('system_id')
             if system_id is not None:
                 valid=connection.execute('SELECT 1 FROM qc_detection_systems WHERE id=? AND template_item_id=?',
                     (system_id,item['source_template_item_id'])).fetchone()
